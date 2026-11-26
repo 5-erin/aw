@@ -1315,11 +1315,6 @@ local function freeTypesOf(n: NormalizedType): { Type }?
 end
 
 local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResult
-    -- `unknown` is not a useful narrowing of an upper bound.
-    if isUnknown(b) then
-        return subtypeSuccess()
-    end
-
     local aFrees = freeTypesOf(a)
     if aFrees then
         -- TODO luau removing annotation causes read-write indexer mismatch error
@@ -1336,11 +1331,6 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
     end
 
     local surpressed = a.errors or b.errors
-
-    -- `never` is a proper narrowing, that's why we want to handle it before hitting this early-out.
-    if isNever(b) and not isNever(a) then
-        return subtypeFailure(surpressed, "Nothing is a subtype of `never` except `never` itself.")
-    end
 
     local bFrees = freeTypesOf(b)
     if bFrees then
@@ -3024,7 +3014,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
                 if result.holds then
                     table.insert(boundsChanges, result.requiredBoundsChanges)
                 else
-                    table.insert(failed, `'{ normalizedFunctionComponentToString(component) }' expects argument { i } to be '{ normalizationToString(param) }'.`)
+                    table.insert(failed, `'{ normalizedFunctionComponentToString(component) }' expects argument { i } to be '{ normalizationToString(param) }': { result.failedPath }`)
                     allOk = false
                 end
             end

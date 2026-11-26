@@ -414,7 +414,6 @@ local function unify(a: Type, b: Type, expr: caw.Expression, depth: number?): bo
         success = unify(b, a, expr, depth + 1)
 
     elseif a.Kind == "Operator" and b.Kind == "Operator" then
-        -- `unknown` always unifies
         if a.Name ~= b.Name or #a.Types ~= #b.Types then
             success = false
             local reportMismatch = true

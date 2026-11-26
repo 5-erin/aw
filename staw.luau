@@ -742,11 +742,17 @@ test("intersect() strings mismatching", function()
     expectType(result, "w").toBe("never")
 end)
 
-test("isFunctionSubtypeOf() generics instantiation", function()
-    requireNoErrors(check([[
-        let x: <T>(T) -> T = valuenever
-        let y: <U>(U) -> U = x
-    ]]))
+test("isFunctionSubtypeOf() equivalent generics subtyping instantiation", function()
+    requireError(
+        check([[
+            let x: <T>(T) -> T = valuenever
+            let y: <U>(U) -> U = x
+            let z: <A, B>(A | B) -> A = x
+            let w: <C, D>(C) -> C | D = x
+        ]]),
+        "3:56: Type error: '<T>(T) -> T' is not a subtype of '<A, B>(A | B) -> A'. "
+            .. "\n* 'T' would have to be a subtype of 'A' while being called with 'A | B'."
+    )
 end)
 
 test("union() generics", function()

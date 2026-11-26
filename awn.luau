@@ -1314,16 +1314,32 @@ local function freeTypesOf(n: NormalizedType): { Type }?
     end
 end
 
+--[[
+local function concretePortionOf(n: NormalizedType): NormalizedType
+    return {
+        errors = n.errors,
+        nils = n.nils,
+        booleans = n.booleans,
+        numbers = n.numbers,
+        strings = n.strings,
+        lists = n.lists,
+        functions = n.functions,
+    }
+end
+]]--
+
 local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResult
     local aFrees = freeTypesOf(a)
     if aFrees then
         -- TODO luau removing annotation causes read-write indexer mismatch error
         local changes: { RequiredBoundsChange } = {}
+        -- local rem = negate(concretePortionOf(a))
 
         for _, free in aFrees do
             table.insert(changes, {
                 Target = free,
                 IntersectUpperWith = awn.normalizationToType(b),
+                -- IntersectUpperWith = awn.normalizationToType(intersect(b, rem)),
             })
         end
 

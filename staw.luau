@@ -3,6 +3,7 @@ local caw = require("./caw")
 local awn = require("./awn")
 
 local tests: { { read name: string, read run: () -> () } } = {}
+local checks = 0
 
 local function test(name: string, fn: () -> ())
     table.insert(tests, { name = name, run = fn })
@@ -12,6 +13,8 @@ local function expect<T>(value: T)
     local t = {}
 
     function t.toBe(other: T)
+        checks += 1
+
         if value ~= other then
             error(`FAILTEST: "{ value }" ({ typeof(value) }) was not "{ other }" ({ typeof(other) }).`)
         end
@@ -44,6 +47,8 @@ local function check(source): CheckResult
 end
 
 local function requireNoErrors(result: CheckResult)
+    checks += 1
+
     if #result.errors > 0 then
         -- TODO luau cast.
         error(`FAILTEST: Got { #result.errors } error(s):\n* { table.concat(result.errors :: any, "\n* ") }`)
@@ -737,6 +742,19 @@ test("intersect() strings mismatching", function()
     expectType(result, "w").toBe("never")
 end)
 
+test("isFunctionSubtypeOf() generics instantiation", function()
+    requireNoErrors(check([[
+        let x: <T>(T) -> T = valuenever
+        let y: <U>(U) -> U = x
+    ]]))
+end)
+
+test("union() generics", function()
+    expectType(requireNoErrors(check([[
+        let x: simplify<<T, U>(T | U) -> U | T> = valuenever
+    ]])), "x").toBe("<T, U>(T | U) -> T | U")
+end)
+
 local function runTests(prefix: string?)
     if prefix then
         print(`Running all tests with prefix "{ prefix }".\n`)
@@ -762,7 +780,7 @@ local function runTests(prefix: string?)
         end
     end
 
-    print(`{ succeeded } succeeded, { failed } failed.`)
+    print(`{ checks } checks. { succeeded } tests succeeded, { failed } failed.`)
 end
 
 return runTests

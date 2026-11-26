@@ -569,6 +569,14 @@ local function union(a: NormalizedType, b: NormalizedType): NormalizedType
             end
         end
 
+        for ty, intersect in b.pending do
+            if nowPending[ty] then
+                continue
+            end
+
+            nowPending[ty] = intersect
+        end
+
         pending = nowPending
     else
         pending = a.pending or b.pending
@@ -1760,6 +1768,17 @@ local function typeToString(ty, tsopts: ToStringOptions?)
     return normalString
 end
 
+-- TODO luau This should infer as having a `read` indexer.
+local function keysOf<K>(t: { read [K]: unknown }): { K }
+    local keys = {}
+
+    for k, _ in t do
+        table.insert(keys, k)
+    end
+
+    return keys
+end
+
 local function normalizationToType(n: NormalizedType): Type
     local t: { Type } = {}
 
@@ -1790,6 +1809,8 @@ local function normalizationToType(n: NormalizedType): Type
             table.insert(t, stringType)
         elseif not isStringNever(n.strings) then
             local strs: { Type } = {}
+            local singles = keysOf(n.strings.singletons)
+            table.sort(singles)
 
             for s, _ in n.strings.singletons do
                 local sty = singletonType(s)
@@ -1847,8 +1868,30 @@ local function normalizationToType(n: NormalizedType): Type
 
         if n.pending then
             local pends = {}
+            local pendsOrdered = keysOf(n.pending)
 
-            for ty, inter in n.pending do
+            table.sort(pendsOrdered, function(a: Type, b: Type)
+                local as = ""
+                local bs = ""
+
+                if a.Kind == "Generic" then
+                    as = a.Name or ""
+                elseif a.Kind == "PendingExpansion" then
+                    as = a.Name
+                end
+
+                if b.Kind == "Generic" then
+                    bs = b.Name or ""
+                elseif b.Kind == "PendingExpansion" then
+                    bs = b.Name
+                end
+
+                return as < bs
+            end)
+
+            for _, ty in pendsOrdered do
+                local inter = n.pending[ty]
+
                 if isUnknown(inter) then
                     table.insert(pends, ty)
                 else

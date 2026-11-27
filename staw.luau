@@ -761,6 +761,23 @@ test("union() generics", function()
     ]])), "x").toBe("<T, U>(T | U) -> T | U")
 end)
 
+test("function call instantiation of generics", function()
+    expectType(requireNoErrors(check([[
+        function f<T>(l: { T })
+            return l[1]
+        end
+
+        let x = f({ 1, true })
+    ]])), "x").toBe("true | number")
+end)
+
+test("intersection of generics", function()
+    expectType(requireNoErrors(check([[
+        function f<T>(): simplify<T & T>
+        end
+    ]])), "f").toBe("<T>() -> T")
+end)
+
 local function runTests(prefix: string?)
     if prefix then
         print(`Running all tests with prefix "{ prefix }".\n`)

@@ -226,6 +226,8 @@ local function negationType(negated: Type)
 end
 
 local function unionType(components: { read Type })
+    assert(#components > 1)
+
     return makeType{
         Kind = "Union",
         Components = components,
@@ -233,6 +235,8 @@ local function unionType(components: { read Type })
 end
 
 local function intersectionType(components: { read Type })
+    assert(#components > 1)
+
     return makeType{
         Kind = "Intersection",
         Components = components,
@@ -734,7 +738,8 @@ local function intersect(a: NormalizedType, b: NormalizedType, inside: { [Type]:
             end
             nowInside[ty] = true
 
-            pending[ty] = intersect(intersectsWith, b)
+            local bTy = b.pending and b.pending[ty]
+            pending[ty] = intersect(intersectsWith, bTy or b)
 
             nowInside[ty] = nil
         end
@@ -748,14 +753,16 @@ local function intersect(a: NormalizedType, b: NormalizedType, inside: { [Type]:
             local nowInside = inside or {}
 
             if nowInside[ty] then
-                continue
+                --continue
             end
             nowInside[ty] = true
 
+            local aTy = a.pending and a.pending[ty]
+
             if pending[ty] then
-                pending[ty] = intersect(pending[ty], a, nowInside)
+                pending[ty] = intersect(pending[ty], aTy or a, nowInside)
             else
-                pending[ty] = intersect(intersectsWith, a, nowInside)
+                pending[ty] = intersect(intersectsWith, aTy or a, nowInside)
             end
 
             nowInside[ty] = nil
@@ -1329,10 +1336,25 @@ end
 ]]--
 
 local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResult
+    local bFrees = freeTypesOf(b)
+    if bFrees then
+        local changes: { RequiredBoundsChange } = {}
+
+        for _, free in bFrees do
+            table.insert(changes, {
+                Target = free,
+                UnionLowerWith = awn.normalizationToType(a),
+            })
+        end
+
+        return subtypeSuccess(changes)
+    end
+
     local aFrees = freeTypesOf(a)
     if aFrees then
-        -- TODO luau removing annotation causes read-write indexer mismatch error
         local changes: { RequiredBoundsChange } = {}
+
+        -- TODO luau removing annotation causes read-write indexer mismatch error
         -- local rem = negate(concretePortionOf(a))
 
         for _, free in aFrees do
@@ -1347,20 +1369,6 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
     end
 
     local surpressed = a.errors or b.errors
-
-    local bFrees = freeTypesOf(b)
-    if bFrees then
-        local changes: { RequiredBoundsChange } = {}
-
-        for _, free in bFrees do
-            table.insert(changes, {
-                Target = free,
-                UnionLowerWith = awn.normalizationToType(a),
-            })
-        end
-
-        return subtypeSuccess(changes)
-    end
 
     if a.nils and not b.nils then
         return subtypeFailure(surpressed, "Unexpected `nil`.")
@@ -1896,7 +1904,7 @@ local function normalizationToType(n: NormalizedType): Type
             end)
 
             for _, ty in pendsOrdered do
-                local inter = n.pending[ty]
+                local inter = assert(n.pending[ty])
 
                 if isUnknown(inter) then
                     table.insert(pends, ty)
@@ -1905,10 +1913,12 @@ local function normalizationToType(n: NormalizedType): Type
                 end
             end
 
-            if #pends == 1 then
-                table.insert(t, pends[1])
-            else
-                table.insert(t, unionType(pends))
+            if #pends > 0 then
+                if #pends == 1 then
+                    table.insert(t, pends[1])
+                else
+                    table.insert(t, unionType(pends))
+                end
             end
         end
     end
@@ -1994,7 +2004,7 @@ local function constrainSubtype(state: InferenceState, position: caw.Position, s
 
     for _, free in erroneous do
         assert(free.Kind == "Free")
-        table.insert(typeErrors, `Internal error: { typeToString(free) } has incompatible bounds: { typeToString(awn.simplify(free.LowerBound)) } </: { typeToString(awn.simplify(free.UpperBound)) }`)
+        errorReport(`Internal error: { typeToString(free) } has incompatible bounds: { typeToString(awn.simplify(free.LowerBound)) } </: { typeToString(awn.simplify(free.UpperBound)) }`, position)
     end
 
     awn.check(sub, assert(super), position) -- TODO luau assert.
@@ -2023,7 +2033,7 @@ local function substituteAllIn_(ty: Type, state: SubstitutionState): Type
         fullSub = if fullSub ~= ty then substituteAllIn_(fullSub, state) else fullSub
         state.inside[ty] = nil
 
-        return fullSub
+        return simplify(fullSub)
     end
 
     local replacement = ty
@@ -2116,20 +2126,43 @@ type GatherFreeTypeSubstitutionsState = {
     inside: { [Type]: true? },
 }
 
-local function cleanSubstitution(ty: Type, sub: Type)
+local function cleanSubstitution(ty: Type, sub: Type): Type
     if sub.Kind == "Free" then
         local here = sub
         local inside: { [Type]: true? } = {}
 
         repeat
             inside[here] = true
+
+            local prev = here
             here = here.UpperBound
 
             if inside[here] then
-                sub = unknownType
-                break
+                -- sub = unknownType
+                print("collapsed")
+                prev.UpperBound = unknownType
             end
         until here.Kind ~= "Free"
+
+        here = sub
+        table.clear(inside)
+
+        repeat
+            inside[here] = true
+
+            local prev = here
+            here = here.LowerBound
+
+            if inside[here] then
+                -- sub = unknownType
+                print("collapsed")
+                prev.LowerBound = neverType
+            end
+        until here.Kind ~= "Free"
+    elseif sub.Kind == "Union" or sub.Kind == "Intersection" then
+        for _, component in sub.Components do
+            cleanSubstitution(ty, component)
+        end
     end
 
     return sub
@@ -2187,7 +2220,7 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
                         replacement = genericType()
                         table.insert(state.generics, replacement)
                     else
-                        log(`{ typeToString(ty, { HideFreeTypeBounds = true }) } will be clipped to its upper bound '{ typeToString(upper) }' even though it appears in an invariant position`)
+                        log(`{ typeToString(ty, { HideFreeTypeBounds = true }) } will be clipped to its upper bound '{ typeToString(upper) }' even though it appears in a generic position`)
 
                         replacement = upper
                     end
@@ -2247,13 +2280,7 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
             end
             ]=]--
 
-            -- TODO: If we don't do this, then generics are left as free types in implicit instantiations at call sites.
-            if not previous or not opts.alwaysConcretize or sub.Kind ~= "Free" then
-                state.substitutions[ty] = cleanSubstitution(ty, sub)
-            else
-                log(`Discarding substitution { typeToString(sub) } for { typeToString(ty) } ({ state.polarity }) because { typeToString(previous) } was already set`)
-            end
-
+            state.substitutions[ty] = cleanSubstitution(ty, makeIntersection(sub, previous or unknownType))
             log(`{ state.polarity } { typeToString(ty) } => { typeToString(state.substitutions[ty]) }`)
         end
 
@@ -2941,7 +2968,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
                 if retTy == false then
                     return errorReport(`Function is annotated as returning no value, but returning a value here.`, expr.Position)
                 else
-                    local thisRet = infer(state, expr.Return, if retTy.Kind == "Free" then freeType() else retTy)
+                    local thisRet = infer(state, expr.Return)
 
                     if thisRet then
                         constrainSubtype(state, expr.Position, thisRet, retTy)

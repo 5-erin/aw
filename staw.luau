@@ -135,10 +135,6 @@ test("error infer() BinaryOperation '=' builtins", function()
     requireError(check("print = 2"), "1:3: Cannot assign to builtins.")
 end)
 
-test("infer() BinaryOperation '=' function parameter", function()
-    expectType(requireNoErrors(check("function f(x) x = 1 end")), "f").toBe("(number) -> ()")
-end)
-
 test("infer() BinaryOperation '=' function parameter non-free", function()
     expectType(requireNoErrors(check("function f(x: number) x = 1 end")), "f").toBe("(number) -> ()")
 end)
@@ -711,9 +707,22 @@ test("bad recursive bounds", function()
     ]]))
 
     expectType(result, "a").toBe("(unknown, unknown) -> ()")
+    -- TODO PROVISIONAL
     expectType(result, "b").toBe("<V>(V, unknown) -> V")
     expectType(result, "c").toBe("<V>(V, V) -> V")
     expectType(result, "d").toBe("<V>(V, V) -> { V }")
+end)
+
+test("free type with lower bound generalizes to union", function()
+    expectType(requireNoErrors(check([[
+        function f(x, y)
+            if y then
+                x = 1
+            end
+
+            return x
+        end
+    ]])), "f").toBe("<V>(number | V, unknown) -> number | V")
 end)
 
 local function runTests(prefix: string?)

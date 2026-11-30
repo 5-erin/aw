@@ -2310,11 +2310,20 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
 
             -- When concretizing, we always want to take the lower bound.
             if polarity == "Mixed" and not opts.alwaysConcretize then
+                local normLower = normalize(lower)
+
                 -- We do not support generic constraints yet. If we have an upper bound, clip it to that bound instead.
-                if not opts.alwaysConcretize and isUnknown(normUpper) then
-                    replacement = genericType()
-                    table.insert(state.generics, replacement)
-                    log(`Introduced generic { typeToString(replacement) } for { typeToString(ty) }`)
+                if isUnknown(normUpper) then
+                    local gen = genericType()
+                    table.insert(state.generics, gen)
+
+                    if isNever(normLower) then
+                        replacement = gen
+                    else
+                        replacement = makeUnion(gen, lower)
+                    end
+
+                    log(`Introduced generic { typeToString(gen) } in { typeToString(replacement) } for { typeToString(ty) }`)
                 else
                     log(`{ typeToString(ty, { HideFreeTypeBounds = true }) } will be clipped to its upper bound '{ typeToString(upper) }' even though it appears in a generic position`)
                     replacement = upper
@@ -2710,46 +2719,19 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             local value = expr.Right
 
             assert(variable.Type == "Reference")
-            local ref = typeAssociations[variable.Reference] or localTypeAssociations[variable.Reference]
+            local ref = localTypeAssociations[variable.Reference]
 
             if not ref then
-                return errorReport(`Undefined variable '{ variable.Reference }'.`, variable.Position)
-            end
-
-            if not ref.Expression then
-                return errorReport(`Cannot assign to builtins.`, variable.Position)
-            end
-
-            assert(ref.Expression.Type == "Declaration" or ref.Expression.Type == "Function", ref.Expression.Type)
-
-            local annoTy = if ref.Expression.Type == "Declaration" and ref.Expression.Declaration.Annotation then typeAnnotationToType(ref.Expression.Position, ref.Expression.Declaration.Annotation) else nil
-            local valueTy = infer(state, value, annoTy or ref.Type)
-
-            if ref.Expression.Type == "Function" then -- Function parameter.
-                if ref.Type.Kind == "Free" and ref.Type ~= valueTy then
-                    -- TODO luau, type error is reported on `ref.Type.UpperBound` instead of the `infer` call (returning optional `Type`).
-                    -- local ty = makeIntersection(ref.Type.UpperBound, infer(state, value))
-                    local ty = makeIntersection(ref.Type.UpperBound, valueTy)
-                    ref.Type.UpperBound = ty
-
-                    return ty
+                if typeAssociations[variable.Reference] then
+                    return errorReport(`Cannot assign to builtins.`, variable.Position)
                 else
-                    return ref.Type
+                    return errorReport(`Undefined variable '{ variable.Reference }'.`, variable.Position)
                 end
             end
 
-            assert(ref.Expression.Type == "Declaration")
+            constrainSubtype(state, expr.Right.Position, infer(state, value), ref.Type)
+            return ref.Type
 
-            if annoTy then
-                constrainSubtype(state, value.Position, valueTy, annoTy)
-            else
-                localTypeAssociations[variable.Reference] = {
-                    Expression = ref.Expression,
-                    Type = makeUnion(ref.Type, valueTy),
-                }
-            end
-
-            return annoTy or valueTy
         elseif expr.Operator == "+" or expr.Operator == "-" or expr.Operator == "*"
             or expr.Operator == "/" or expr.Operator == "//"
         then

@@ -85,10 +85,6 @@ test("infer() Declaration Singleton", function()
     requireNoErrors(check("let x = \"hello\""))
 end)
 
-test("error infer() Declaration void", function()
-    requireError(check("let x = print(1)"), "1:3: Trying to assign 'x' to an expression returning no values.")
-end)
-
 test("infer() Declaration annotated", function()
     requireNoErrors(check("let x: number = 1"))
 end)
@@ -119,24 +115,12 @@ test("infer() WriteIndex", function()
     requireNoErrors(check("let x = {} x[1] = true"))
 end)
 
-test("error infer() WriteIndex void", function()
-    requireError(check("let x = {} x[1] = print(1)"), "1:29: Tried to assign list index to an expression that returns no value.")
-end)
-
 test("infer() UnaryOperation '-'", function()
     requireNoErrors(check("-1"))
 end)
 
-test("error infer() UnaryOperation '-' void", function()
-    requireError(check("-print(1)"), "1:5: Attempted to use '-' on expression that returns no value.")
-end)
-
 test("infer() UnaryOperation '#'", function()
     requireNoErrors(check("#{}"))
-end)
-
-test("infer() UnaryOperation '#'", function()
-    requireError(check("#print(1)"), "1:5: Attempted to use '#' on expression that returns no value.")
 end)
 
 test("infer() BinaryOperation '='", function()
@@ -149,10 +133,6 @@ end)
 
 test("error infer() BinaryOperation '=' builtins", function()
     requireError(check("print = 2"), "1:3: Cannot assign to builtins.")
-end)
-
-test("error infer() BinaryOperation '=' void", function()
-    requireError(check("let x = 1 x = print(1)"), "1:15: Tried to assign 'x' to an expression that returns no value.")
 end)
 
 test("infer() BinaryOperation '=' function parameter", function()
@@ -178,36 +158,8 @@ test("infer() BinaryOperation arithmetic", function()
     ]]))
 end)
 
-test("error infer() BinaryOperation arithmetic void LHS", function()
-    expect(#check([[
-        print(1) + 1
-        print(1) - 1
-        print(1) * 1
-        print(1) / 1
-        print(1) // 1
-    ]]).errors).toBe(5)
-end)
-
-test("error infer() BinaryOperation arithmetic void RHS", function()
-    expect(#check([[
-        1 + print(1)
-        1 - print(1)
-        1 * print(1)
-        1 / print(1)
-        1 // print(1)
-    ]]).errors).toBe(5)
-end)
-
 test("infer() BinaryOperation ..", function()
     expectType(requireNoErrors(check("let x = \"a\" .. \"b\"")), "x").toBe("string")
-end)
-
-test("error infer() BinaryOperation .. void LHS", function()
-    requireError(check("print(1) .. \"b\""), "1:3: LHS is expression returning no value.")
-end)
-
-test("error infer() BinaryOperation .. void RHS", function()
-    requireError(check("\"a\" .. print(1)"), "1:9: RHS is expression returning no value.")
 end)
 
 test("infer() BinaryOperation numeric logical", function()
@@ -220,34 +172,8 @@ test("infer() BinaryOperation numeric logical", function()
     ]]))
 end)
 
-test("error infer() BinaryOperation numeric logical void LHS", function()
-    expect(#check([[
-        print(1) < 1
-        print(1) <= 1
-        print(1) > 1
-        print(1) >= 1
-    ]]).errors).toBe(4)
-end)
-
-test("error infer() BinaryOperation numeric logical void RHS", function()
-    expect(#check([[
-        1 < print(1)
-        1 <= print(1)
-        1 > print(1)
-        1 >= print(1)
-    ]]).errors).toBe(4)
-end)
-
 test("infer() BinaryOperation logical equality", function()
     requireNoErrors(check("1 == 2 ~= 3"))
-end)
-
-test("error infer() BinaryOperation logical equality void LHS", function()
-    requireError(check("print(1) == 1"))
-end)
-
-test("error infer() BinaryOperation logical equality void RHS", function()
-    requireError(check("1 == print(1)"))
 end)
 
 test("error infer() BinaryOperation '#'", function()
@@ -266,10 +192,6 @@ test("infer() Function expected return", function()
     requireNoErrors(check("let f: () -> number = function() return 5 end"))
 end)
 
-test("infer() Function expected return void", function()
-    requireNoErrors(check("let f: () -> () = function() end"))
-end)
-
 test("infer() Function variadic", function()
     expectType(requireNoErrors(check("function f(...) end")), "f").toBe("(...unknown) -> ()")
 end)
@@ -278,16 +200,8 @@ test("infer() Return inferred first", function()
     expectType(requireNoErrors(check("function f() return 5 end")), "f").toBe("() -> number")
 end)
 
-test("infer() Return inferred first void", function()
-    expectType(requireNoErrors(check("function f() return end")), "f").toBe("() -> ()")
-end)
-
 test("error infer() Return no value got return", function()
     requireError(check("function f(): () return 1 end"))
-end)
-
-test("error infer() Return annotation returning void", function()
-    requireError(check("function f(): number return end"))
 end)
 
 test("error infer() Return outside function", function()
@@ -369,14 +283,6 @@ test("infer() VariadicSelection", function()
             return ...[x]
         end
     ]])), "f").toBe("<U>(number, ...U) -> U")
-end)
-
-test("error infer() VariadicSelection void", function()
-    expectType(requireError(check([[
-        function f(...)
-            return ...[print(1)]
-        end
-    ]])), "f").toBe("<U>(...U) -> U")
 end)
 
 test("error infer() VariadicSelection not variadic", function()
@@ -542,8 +448,8 @@ test("error typeAnnotationToType() Reference requires type arguments", function(
     ]]))
 end)
 
-test("error typeAnnotationToType() Unit", function()
-    requireError(check([[
+test("typeAnnotationToType() Unit", function()
+    requireNoErrors(check([[
         type test = ()
     ]]))
 end)

@@ -13,14 +13,17 @@ local caw = require("./caw")
 local logInference = false
 local typeErrors = {}
 
+-- `*error*`.
 type ErrorType = {
     read Kind: "error",
 }
 
+-- `unknown`.
 type UnknownType = {
     read Kind: "unknown",
 }
 
+-- `never.`
 type NeverType = {
     read Kind: "never",
 }
@@ -31,6 +34,7 @@ type NeverType = {
 -- "Mixed"    = Appears in both kinds of positions, generalize.
 type Polarity = "Unknown" | "Negative" | "Positive" | "Mixed"
 
+-- `[T <:] 'a [<: U]`.
 type FreeType = {
     read Kind: "Free",
     Id: number,
@@ -38,6 +42,7 @@ type FreeType = {
     LowerBound: Type,
 }
 
+-- `T`.
 type GenericType = {
     read Kind: "Generic",
     read Name: string?,
@@ -51,39 +56,51 @@ type PendingExpansionType = {
     read Arguments: { read Type },
 }
 
+-- `()`.
+type UnitType = {
+    read Kind: "Unit",
+}
+
+-- `nil`, `boolean`, `number`, `string`, `list`, `function`.
 type PrimitiveType = {
     read Kind: "Primitive",
     read Primitive: "nil" | "boolean" | "number" | "string" | "list" | "function"
 }
 
+-- `true`, `"hello"`.
 type SingletonType = {
     read Kind: "Singleton",
     read Value: string | boolean,
 }
 
+-- `{ T }`.
 type ListType = {
     read Kind: "List",
     read Items: Type,
 }
 
+-- `<T>(T, U) -> V`.
 type FunctionType = {
     read Kind: "Function",
     read Generics: { read Type },
     read Parameters: { read Type },
     read Variadic: Type,
-    read Returns: Type?,
+    read Returns: Type,
 }
 
+-- `~T`.
 type NegationType = {
     read Kind: "Negation",
     read Negated: Type,
 }
 
+-- `T | U`.
 type UnionType = {
     read Kind: "Union",
     read Components: { read Type },
 }
 
+-- `T & U`.
 type IntersectionType = {
     read Kind: "Intersection",
     read Components: { read Type },
@@ -93,6 +110,7 @@ type TypeData =
     | ErrorType
     | NeverType
     | UnknownType
+    | UnitType
     | PrimitiveType
     | ListType
     | SingletonType
@@ -122,7 +140,7 @@ type NormalizedFunctionComponentType = {
     read generics: { read Type },
     read parameters: { read NormalizedType },
     read variadic: NormalizedType,
-    read returns: NormalizedType?,
+    read returns: NormalizedType,
 }
 
 type NormalizedFunctionType = {
@@ -133,6 +151,7 @@ type NormalizedFunctionType = {
 export type NormalizedType = {
     aliasName: string?,
     read errors:   boolean,
+    read units:    boolean,
     read nils:     boolean,
     read booleans: NormalizedBooleanType,
     read numbers:  boolean,
@@ -165,6 +184,7 @@ end
 local errorType = makeType{ Kind = "error" }
 local neverType = makeType{ Kind = "never" }
 local unknownType = makeType{ Kind = "unknown" }
+local unitType = makeType{ Kind = "Unit" }
 local nilType = makeType{ Kind = "Primitive", Primitive = "nil" }
 local booleanType = makeType{ Kind = "Primitive", Primitive = "boolean" }
 local numberType = makeType{ Kind = "Primitive", Primitive = "number" }
@@ -214,7 +234,7 @@ local function listType(items: Type)
     }
 end
 
-local function functionType(generics: { read Type }, parameters: { read Type }, variadic: Type, returns: Type?)
+local function functionType(generics: { read Type }, parameters: { read Type }, variadic: Type, returns: Type)
     return makeType{
         Kind = "Function",
         Generics = generics,
@@ -372,6 +392,7 @@ end
 local function normalizedNever(): NormalizedType
     return {
         errors = false,
+        units = false,
         nils = false,
         booleans = { hasTrue = false, hasFalse = false },
         numbers = false,
@@ -383,6 +404,7 @@ end
 local function normalizedUnknown(): NormalizedType
     return {
         errors = false,
+        units = true,
         nils = true,
         booleans = { hasTrue = true, hasFalse = true },
         numbers = true,
@@ -411,7 +433,8 @@ local function isStringTop(s: NormalizedStringType)
 end
 
 local function isNever(n: NormalizedType)
-    return not n.nils
+    return not n.units
+        and not n.nils
         and isBooleanNever(n.booleans)
         and not n.numbers
         and isStringNever(n.strings)
@@ -423,7 +446,8 @@ end
 local function isUnknown(n: NormalizedType)
     -- Check for all tops.
     return not not (
-        n.nils
+        n.units
+        and n.nils
         and isBooleanTop(n.booleans)
         and n.numbers
         and isStringTop(n.strings)
@@ -455,6 +479,7 @@ local function negate(n: NormalizedType): NormalizedType
 
     return {
         errors = errors,
+        units = not n.units,
         nils = not n.nils,
         booleans = { hasTrue = not n.booleans.hasTrue, hasFalse = not n.booleans.hasFalse },
         numbers = not n.numbers,
@@ -466,6 +491,7 @@ end
 
 local function union(a: NormalizedType, b: NormalizedType): NormalizedType
     local errors = a.errors or b.errors
+    local units = a.units or b.units
     local nils = a.nils or b.nils
     local numbers = a.numbers or b.numbers
 
@@ -653,6 +679,7 @@ local function union(a: NormalizedType, b: NormalizedType): NormalizedType
 
     return {
         errors = errors,
+        units = units,
         nils = nils,
         booleans = booleans,
         numbers = numbers,
@@ -665,6 +692,7 @@ end
 
 local function intersect(a: NormalizedType, b: NormalizedType, inside: { [Type]: true? }?): NormalizedType
     local errors = a.errors or b.errors
+    local units = a.units and b.units
     local nils = a.nils and b.nils
     local numbers = a.numbers and b.numbers
 
@@ -836,6 +864,7 @@ local function intersect(a: NormalizedType, b: NormalizedType, inside: { [Type]:
 
     return {
         errors = errors,
+        units = units,
         nils = nils,
         booleans = booleans,
         numbers = numbers,
@@ -853,6 +882,7 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
     inside[ty] = true
 
     local errors = false
+    local units = false
     local nils = false
     local booleans = { hasTrue = false, hasFalse = false }
     local numbers = false
@@ -864,6 +894,7 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
     if ty.Kind == "error" then
         errors = true
     elseif ty.Kind == "unknown" then
+        units = true
         nils = true
         booleans.hasTrue = true
         booleans.hasFalse = true
@@ -878,6 +909,8 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
 
         nowPending[ty] = normalizedUnknown()
         pending = nowPending
+    elseif ty.Kind == "Unit" then
+        units = true
     elseif ty.Kind == "Primitive" then
         if ty.Primitive == "nil" then
             nils = true
@@ -922,7 +955,7 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
                     generics = ty.Generics,
                     parameters = params,
                     variadic = normalize_(ty.Variadic, inside),
-                    returns = if ty.Returns then normalize_(ty.Returns, inside) else nil,
+                    returns = normalize_(ty.Returns, inside),
                 },
             }
         }
@@ -934,6 +967,7 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
 
     local n: NormalizedType = {
         errors = errors,
+        units = units,
         nils = nils,
         booleans = booleans,
         numbers = numbers,
@@ -1198,7 +1232,7 @@ local function normalizedFunctionComponentToFunctionType(nfc: NormalizedFunction
         nfc.generics,
         parameters,
         awn.normalizationToType(nfc.variadic),
-        if nfc.returns then awn.normalizationToType(nfc.returns) else nil
+        awn.normalizationToType(nfc.returns)
     )
 end
 
@@ -1446,6 +1480,10 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
 
     local surpressed = a.errors or b.errors
 
+    if a.units and not b.units then
+        return subtypeFailure(surpressed, "Unexpected `()`.")
+    end
+
     if a.nils and not b.nils then
         return subtypeFailure(surpressed, "Unexpected `nil`.")
     end
@@ -1673,6 +1711,8 @@ local function typeToString_(ty: Type, state: ToStringState): string
         str = "never"
     elseif ty.Kind == "unknown" then
         str = "unknown"
+    elseif ty.Kind == "Unit" then
+        str = "()"
     elseif ty.Kind == "Primitive" then
         str = ty.Primitive
     elseif ty.Kind == "List" then
@@ -1888,6 +1928,10 @@ local function normalizationToType(n: NormalizedType): Type
     if isUnknown(n) then
         table.insert(t, unknownType)
     else
+        if n.units then
+            table.insert(t, unitType)
+        end
+
         if n.nils then
             table.insert(t, nilType)
         end
@@ -1952,7 +1996,7 @@ local function normalizationToType(n: NormalizedType): Type
                         params[i] = normalizationToType(param)
                     end
 
-                    cs[i] = functionType(f.generics, params, normalizationToType(f.variadic), if f.returns then normalizationToType(f.returns) else nil)
+                    cs[i] = functionType(f.generics, params, normalizationToType(f.variadic), normalizationToType(f.returns))
                 end
 
                 if #cs == 1 then
@@ -2047,7 +2091,7 @@ local typeAssociations: { read [string]: { Expression: caw.Expression?, Type: Ty
     },
 
     print = {
-        Type = functionType({}, { unknownType }, unknownType),
+        Type = functionType({}, {}, unknownType, unitType),
     },
     tostring = {
         Type = functionType({}, { unknownType }, neverType, stringType),
@@ -2123,9 +2167,8 @@ local function substituteAllIn_(ty: Type, state: SubstitutionState): Type
 
     local replacement = ty
 
-    if ty.Kind == "error" or ty.Kind == "never" or ty.Kind == "unknown"
-        or ty.Kind == "Primitive" or ty.Kind == "Singleton" or ty.Kind == "Generic"
-        or ty.Kind == "Free"
+    if ty.Kind == "error" or ty.Kind == "never" or ty.Kind == "unknown" or ty.Kind == "Unit"
+        or ty.Kind == "Primitive" or ty.Kind == "Singleton" or ty.Kind == "Generic" or ty.Kind == "Free"
     then
         replacement = ty
     elseif ty.Kind == "List" then
@@ -2137,8 +2180,7 @@ local function substituteAllIn_(ty: Type, state: SubstitutionState): Type
             params[i] = substituteAllIn_(param, state)
         end
 
-        local rets = if ty.Returns then substituteAllIn_(ty.Returns, state) else nil
-        replacement = functionType(ty.Generics, params, substituteAllIn_(ty.Variadic, state), rets)
+        replacement = functionType(ty.Generics, params, substituteAllIn_(ty.Variadic, state), substituteAllIn_(ty.Returns, state))
 
     elseif ty.Kind == "Negation" then
         replacement = negationType(substituteAllIn_(ty.Negated, state))
@@ -2362,8 +2404,8 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
         end
 
         state.polarity = prevPolarity
-    elseif ty.Kind == "unknown" or ty.Kind == "never" or ty.Kind == "error" or ty.Kind == "Primitive"
-        or ty.Kind == "Generic" or ty.Kind == "Singleton"
+    elseif ty.Kind == "unknown" or ty.Kind == "never" or ty.Kind == "error" or ty.Kind == "Unit"
+        or ty.Kind == "Primitive" or ty.Kind == "Generic" or ty.Kind == "Singleton"
     then
         -- Nothing.
     else
@@ -2484,7 +2526,7 @@ local function typeAnnotationToType_(position: caw.Position, annotation: caw.Typ
         return table.clone(errorType) -- For alias names.
 
     elseif annotation.Kind == "Unit" then
-        return errorReport(`'()' is only valid as a function return type annotation.`, position)
+        return table.clone(unitType)
 
     elseif annotation.Kind == "Reference" then
         local ty = typeEnv[annotation.Reference] or localTypeEnv[annotation.Reference]
@@ -2528,7 +2570,7 @@ local function typeAnnotationToType_(position: caw.Position, annotation: caw.Typ
             params[i] = typeAnnotationToType_(position, param)
         end
 
-        return functionType(gens, params, variadic, if annotation.Returns then typeAnnotationToType_(position, annotation.Returns) else nil)
+        return functionType(gens, params, variadic, if annotation.Returns then typeAnnotationToType_(position, annotation.Returns) else unitType)
 
     elseif annotation.Kind == "AliasInstantiation" then
         local arguments = table.create<<Type>>(#annotation.Arguments)
@@ -2572,7 +2614,7 @@ local function typeAnnotationToType(position: caw.Position, annotation: caw.Type
     return awn.reduceTypeFunctions(ty)
 end
 
-local function infer(state: InferenceState, expr: caw.Expression, expected: Type?): Type?
+local function infer(state: InferenceState, expr: caw.Expression, expected: Type?): Type
     if expr.Type == "Constant" then
         if expr.Constant.Type == "boolean" or expr.Constant.Type == "string" then
             return singletonType(expr.Constant.Value)
@@ -2585,10 +2627,6 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         local expect = anno or freeType()
 
         local ty = if expr.Declaration.Value then infer(state, expr.Declaration.Value, expect) else nilType
-
-        if not ty then
-            errorReport(`Trying to assign '{ expr.Declaration.Name }' to an expression returning no values.`, expr.Position)
-        end
 
         -- TODO luau type error on `ty` when `anno or` is removed
         localTypeAssociations[expr.Declaration.Name] = {
@@ -2618,7 +2656,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         local itemsTy = if expected and expected.Kind == "List" and expected.Items.Kind ~= "Generic" then expected.Items else freeType()
 
         for _, item in expr.List do
-            local currentItemTy = infer(state, item, itemsTy) or errorReport(`Expression does not return a value.`, item.Position)
+            local currentItemTy = infer(state, item, itemsTy)
             constrainSubtype(state, item.Position, currentItemTy, itemsTy)
         end
 
@@ -2627,8 +2665,8 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
     elseif expr.Type == "ReadIndex" then
         local itemsTy = freeType()
 
-        local listTy = infer(state, expr.List, listType(itemsTy)) or errorReport(`Tried to index an expression that returned no value.`, expr.List.Position)
-        local indexTy = infer(state, expr.Index, numberType) or errorReport(`Index was an expression that returned no value.`, expr.Index.Position)
+        local listTy = infer(state, expr.List, listType(itemsTy))
+        local indexTy = infer(state, expr.Index, numberType)
 
         constrainSubtype(state, expr.List.Position, listTy, listType(itemsTy))
         constrainSubtype(state, expr.Index.Position, indexTy, numberType)
@@ -2638,41 +2676,27 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
     elseif expr.Type == "WriteIndex" then
         local itemsTy = expected or freeType()
 
-        local listTy = infer(state, expr.List, listType(itemsTy)) or errorReport(`Tried to index an expression that returned no value.`, expr.List.Position)
-        local indexTy = infer(state, expr.Index, numberType) or errorReport(`Index was an expression that returned no value.`, expr.Index.Position)
+        local listTy = infer(state, expr.List, listType(itemsTy))
+        local indexTy = infer(state, expr.Index, numberType)
 
         constrainSubtype(state, expr.List.Position, listTy, listType(itemsTy))
         constrainSubtype(state, expr.Index.Position, indexTy, numberType)
 
         local valueTy = infer(state, expr.Value, itemsTy)
-
-        if not valueTy then
-            return errorReport(`Tried to assign list index to an expression that returns no value.`, expr.Value.Position)
-        end
-
         constrainSubtype(state, expr.Value.Position, valueTy, itemsTy)
+
         return valueTy
 
     elseif expr.Type == "UnaryOperation" then
         if expr.Operator == "-" then
             local operand = infer(state, expr.Operand, numberType)
-
-            if operand then
-                constrainSubtype(state, expr.Operand.Position, operand, numberType)
-            else
-                errorReport(`Attempted to use '-' on expression that returns no value.`, expr.Operand.Position)
-            end
+            constrainSubtype(state, expr.Operand.Position, operand, numberType)
 
             return numberType
 
         elseif expr.Operator == "#" then
             local operand = infer(state, expr.Operand, unionType({ stringType, topListType }))
-
-            if operand then
-                constrainSubtype(state, expr.Operand.Position, operand, unionType({ stringType, topListType }))
-            else
-                errorReport(`Attempted to use '#' on expression that returns no value.`, expr.Operand.Position)
-            end
+            constrainSubtype(state, expr.Operand.Position, operand, unionType({ stringType, topListType }))
 
             return numberType
         else
@@ -2700,10 +2724,6 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
 
             local annoTy = if ref.Expression.Type == "Declaration" and ref.Expression.Declaration.Annotation then typeAnnotationToType(ref.Expression.Position, ref.Expression.Declaration.Annotation) else nil
             local valueTy = infer(state, value, annoTy or ref.Type)
-
-            if not valueTy then
-                return errorReport(`Tried to assign '{ variable.Reference }' to an expression that returns no value.`, expr.Position)
-            end
 
             if ref.Expression.Type == "Function" then -- Function parameter.
                 if ref.Type.Kind == "Free" and ref.Type ~= valueTy then
@@ -2736,17 +2756,8 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             local leftTy = infer(state, expr.Left, numberType)
             local rightTy = infer(state, expr.Right, numberType)
 
-            if leftTy then
-                constrainSubtype(state, expr.Left.Position, leftTy, numberType)
-            else
-                errorReport(`LHS is expression returning no value.`, expr.Left.Position)
-            end
-
-            if rightTy then
-                constrainSubtype(state, expr.Right.Position, rightTy, numberType)
-            else
-                errorReport(`RHS is expression returning no value.`, expr.Right.Position)
-            end
+            constrainSubtype(state, expr.Left.Position, leftTy, numberType)
+            constrainSubtype(state, expr.Right.Position, rightTy, numberType)
 
             return numberType
 
@@ -2754,17 +2765,8 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             local leftTy = infer(state, expr.Left, stringType)
             local rightTy = infer(state, expr.Right, stringType)
 
-            if leftTy then
-                constrainSubtype(state, expr.Left.Position, leftTy, stringType)
-            else
-                errorReport(`LHS is expression returning no value.`, expr.Left.Position)
-            end
-
-            if rightTy then
-                constrainSubtype(state, expr.Right.Position, rightTy, stringType)
-            else
-                errorReport(`RHS is expression returning no value.`, expr.Right.Position)
-            end
+            constrainSubtype(state, expr.Left.Position, leftTy, stringType)
+            constrainSubtype(state, expr.Right.Position, rightTy, stringType)
 
             return stringType
 
@@ -2774,30 +2776,14 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             local leftTy = infer(state, expr.Left, numberType)
             local rightTy = infer(state, expr.Right, numberType)
 
-            if leftTy then
-                constrainSubtype(state, expr.Left.Position, leftTy, numberType)
-            else
-                errorReport(`LHS is expression returning no value.`, expr.Left.Position)
-            end
-
-            if rightTy then
-                constrainSubtype(state, expr.Right.Position, rightTy, numberType)
-            else
-                errorReport(`RHS is expression returning no value.`, expr.Right.Position)
-            end
+            constrainSubtype(state, expr.Left.Position, leftTy, numberType)
+            constrainSubtype(state, expr.Right.Position, rightTy, numberType)
 
             return booleanType
 
         elseif expr.Operator == "==" or expr.Operator == "~=" then
-            if not infer(state, expr.Left, unknownType) then
-                errorReport(`LHS is expression returning no value.`, expr.Left.Position)
-            end
-
-            if not infer(state, expr.Right, unknownType) then
-                errorReport(`RHS is expression returning no value.`, expr.Right.Position)
-            end
-
             return booleanType
+
         elseif expr.Operator == "#" then
             return errorReport(`'#' is only valid as a unary operator.`, expr.Position)
         else
@@ -2841,11 +2827,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         local prevRetTy = state.ReturnType
 
         if expr.Function.ReturnAnnotation then
-            if expr.Function.ReturnAnnotation.Kind == "Unit" then
-                state.ReturnType = false
-            else
-                state.ReturnType = typeAnnotationToType(expr.Position, expr.Function.ReturnAnnotation)
-            end
+            state.ReturnType = typeAnnotationToType(expr.Position, expr.Function.ReturnAnnotation)
         elseif expected and expected.Kind == "Function" then
             if expected.Returns == nil then
                 state.ReturnType = false
@@ -2874,76 +2856,30 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         local generalizerOptions: GatherFreeTypeSubstitutionsOptions = {
             expression = expr,
             alwaysConcretize = false,
-            polarity = "Unknown",
+            polarity = "Positive",
         }
 
-        local generalizer: GatherFreeTypeSubstitutionsState = {
-            options = generalizerOptions,
-            substitutions = {},
-            generics = {},
+        local functionType = functionType(gens, params, varTy or neverType, if typeof(retTy) == "table" then retTy else unitType)
 
-            polarities = {},
-            polarity = "Unknown",
-            inside = {},
-        }
-
-        log(`{ expr.Position.Line }:{ expr.Position.Column }: Eliminating free types: { typeToString(functionType(gens, params, varTy or neverType, if typeof(retTy) == "table" then retTy else nil)) }`)
-
-        -- Inputs are negative.
-        generalizer.polarity = "Negative"
-
-        for i, param in expr.Function.Parameters do
-            localTypeAssociations[param.Name] = nil
-
-            local paramTy = params[i]
-
-            if paramTy.Kind == "Free" then
-                gatherFreeTypeSubstitutions_(generalizer, paramTy, `parameter '{ param.Name }'`)
-            end
-        end
-
-        if varTy then
-            gatherFreeTypeSubstitutions_(generalizer, varTy, "...")
-        end
-
-        -- Outputs are positive.
-        generalizer.polarity = "Positive"
-
-        if typeof(retTy) == "table" then
-            gatherFreeTypeSubstitutions_(generalizer, retTy, "return type")
-        end
-
-        assert(next(generalizer.inside) == nil)
+        log(`{ expr.Position.Line }:{ expr.Position.Column }: Eliminating free types: { typeToString(functionType) }`)
+        local generalization = gatherFreeTypeSubstitutions(generalizerOptions, functionType, "function")
 
         if logInference then
             log("Free type substitutions:")
-            for fty, ty in generalizer.substitutions do
-                log(`* { typeToString(fty) } => { typeToString(ty) }{ if table.find(generalizer.generics, ty) then " (introduced generic)" else "" }`)
+            for fty, ty in generalization.substitutions do
+                log(`* { typeToString(fty) } => { typeToString(ty) }{ if table.find(generalization.generics, ty) then " (introduced generic)" else "" }`)
             end
             log("")
         end
 
         local substitutor: SubstitutionState = {
-            substitutions = generalizer.substitutions,
+            substitutions = generalization.substitutions,
             traversed = {},
             inside = {},
         }
 
-        for i, param in params do
-            params[i] = substituteAllIn_(param, substitutor)
-        end
-
-        if varTy then
-            varTy = substituteAllIn_(varTy, substitutor)
-        else
-            varTy = neverType
-        end
-
-        if typeof(retTy) == "table" then
-            retTy = substituteAllIn_(retTy, substitutor)
-        end
-
-        table.move(generalizer.generics, 1, #generalizer.generics, #gens + 1, gens)
+        functionType = substituteAllIn_(functionType, substitutor)
+        table.move(generalization.generics, 1, #generalization.generics, #gens + 1, gens)
 
         -- Trim unused generics, e.g. `let x = function(f, y) return f(y) end`.
         local gensCheck = table.clone(gens)
@@ -2956,17 +2892,15 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             end
         end
 
-        local fty = functionType(gens, params, varTy, if typeof(retTy) == "table" then retTy else nil)
-
         if expr.Function.Name then
             localTypeAssociations[expr.Function.Name] = {
-                Type = fty,
+                Type = functionType,
                 Expression = expr,
             }
         end
 
         log("")
-        return fty
+        return functionType
 
     elseif expr.Type == "Return" then
         local retTy = state.ReturnType
@@ -2985,7 +2919,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
 
             assert(state.ReturnType ~= true)
             assert(state.ReturnType ~= false)
-            return state.ReturnType
+            return state.ReturnType or unitType
 
         elseif retTy ~= nil then
             if expr.Return then
@@ -3005,7 +2939,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
                 end
             end
 
-            return nil
+            return unitType
         else
             return errorReport(`Cannot 'return' outside of functions.`, expr.Position)
         end
@@ -3033,7 +2967,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             end
         end
 
-        local callsiteTy = functionType({}, arguments, variadic, expected)
+        local callsiteTy = functionType({}, arguments, variadic, expected or freeType())
 
         log(`{ expr.Position.Line }:{ expr.Position.Column }: Instantiating '{ typeToString(fnTy) }' with '{ typeToString(callsiteTy) }'`)
 
@@ -3067,7 +3001,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         local failed = {}
 
         for _, component in normFn.functions.components do
-            if #component.parameters ~= #arguments and isNever(component.variadic) then
+            if (#component.parameters > #arguments) or (#arguments > #component.parameters and isNever(component.variadic)) then
                 table.insert(failed, `'{ normalizedFunctionComponentToString(component) }' expects { #component.parameters } argument(s).`)
                 continue
             end
@@ -3105,7 +3039,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
                     applyBoundsChanges(changes)
                 end
 
-                return if component.returns then normalizationToType(component.returns) else nil
+                return normalizationToType(component.returns)
             end
         end
 
@@ -3113,7 +3047,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             errorReport(failed[1], expr.Position)
 
             local returns = normFn.functions.components[1].returns
-            return if returns then normalizationToType(returns) else nil
+            return normalizationToType(returns)
         end
 
         local function overloadResolutionFailed(normError)
@@ -3167,7 +3101,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
     elseif expr.Type == "IfCondition" then -- TODO luau cast?
         infer(state, expr.Condition)
 
-        local result = nil
+        local result = unitType
 
         for _, v in expr.IfBody do
             result = infer(state, v)
@@ -3180,12 +3114,12 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
                 last = infer(state, v)
             end
 
-            if last and result then
+            if last then
                 result = makeUnion(result, last)
             end
         end
 
-        if result and expected then
+        if expected then
             constrainSubtype(state, expr.Position, result, expected)
         end
 
@@ -3406,8 +3340,8 @@ local function reduceTypeFunctions(ty: Type): Type
     local inited: Type
 
     if ty.Kind == "error" or ty.Kind == "never" or ty.Kind == "unknown"
-        or ty.Kind == "Primitive" or ty.Kind == "Singleton" or ty.Kind == "Generic"
-        or ty.Kind == "Free"
+        or ty.Kind == "Unit" or ty.Kind == "Primitive" or ty.Kind == "Singleton"
+        or ty.Kind == "Generic" or ty.Kind == "Free"
     then
         inited = ty
     elseif ty.Kind == "PendingExpansion" then
@@ -3498,7 +3432,7 @@ local function reduceTypeFunctions(ty: Type): Type
             ty.Generics,
             params,
             reduceTypeFunctions(ty.Variadic),
-            if ty.Returns then reduceTypeFunctions(ty.Returns) else nil
+            reduceTypeFunctions(ty.Returns)
         )
     else
         unreachable(ty.Kind)
@@ -3622,6 +3556,7 @@ awn.makeType = makeType
 awn.errorType = errorType
 awn.neverType = neverType
 awn.unknownType = unknownType
+awn.unitType = unitType
 awn.nilType = nilType
 awn.booleanType = booleanType
 awn.numberType = numberType

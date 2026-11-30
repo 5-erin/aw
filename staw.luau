@@ -16,7 +16,7 @@ local function expect<T>(value: T)
         checks += 1
 
         if value ~= other then
-            error(`FAILTEST: "{ value }" ({ typeof(value) }) was not "{ other }" ({ typeof(other) }).`)
+            error(`FAILTEST: "{ value }" ({ typeof(value) }) was not "{ other }" ({ typeof(other) }).`, 2)
         end
     end
 
@@ -108,7 +108,7 @@ end)
 test("infer() List with items", function()
     -- TODO PROVISIONAL
     expectType(requireNoErrors(check("let x = { 1, true }")), "x")
-        .toBe("{ (number | true <: 'a) }")
+        .toBe("{ (true | number <: 'a) }")
 end)
 
 test("infer() ReadIndex", function()
@@ -342,7 +342,7 @@ test("infer() IfCondition", function()
         else
             nil
         end
-    ]])), "x").toBe("true | nil")
+    ]])), "x").toBe("nil | true")
 end)
 
 test("infer() VariadicArguments", function()
@@ -776,6 +776,38 @@ test("intersection of generics", function()
         function f<T>(): simplify<T & T>
         end
     ]])), "f").toBe("<T>() -> T")
+end)
+
+test("bad recursive bounds", function()
+    local result = requireNoErrors(check([[
+        function a(x1, y1)
+            x1 = y1
+            y1 = x1
+        end
+
+        function b(x2, y2)
+            x2 = y2
+            y2 = x2
+            return x2
+        end
+
+        function c(x3, y3)
+            x3 = y3
+            y3 = x3
+            return y3
+        end
+
+        function d(x4, y4)
+            x4 = y4
+            y4 = x4
+            return { x4, y4 }
+        end
+    ]]))
+
+    expectType(result, "a").toBe("(unknown, unknown) -> ()")
+    expectType(result, "b").toBe("<V>(V, unknown) -> V")
+    expectType(result, "c").toBe("<V>(V, V) -> V")
+    expectType(result, "d").toBe("<V>(V, V) -> { V }")
 end)
 
 local function runTests(prefix: string?)

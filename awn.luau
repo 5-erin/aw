@@ -33,6 +33,7 @@ type Polarity = "Unknown" | "Negative" | "Positive" | "Mixed"
 
 type FreeType = {
     read Kind: "Free",
+    Id: number,
     UpperBound: Type,
     LowerBound: Type,
 }
@@ -171,9 +172,14 @@ local stringType = makeType{ Kind = "Primitive", Primitive = "string" }
 local topListType = makeType{ Kind = "Primitive", Primitive = "list" }
 local topFunctionType = makeType{ Kind = "Primitive", Primitive = "function" }
 
+local freeTypeCounter = 0
+
 local function freeType(upper: Type?, lower: Type?)
+    freeTypeCounter += 1
+
     return makeType{
         Kind = "Free",
+        Id = freeTypeCounter,
         UpperBound = upper or unknownType,
         LowerBound = lower or neverType,
     }
@@ -248,66 +254,119 @@ local function errorReport(message, position: caw.Position): Type
     return errorType
 end
 
-local function makeUnion(a: Type, b: Type)
-    -- TODO luau cast.
-    a = a :: any
-    b = b :: any
-
-    if a.Kind == "never" then
-        return b
-    elseif b.Kind == "never" then
-        return a
-    end
-
-    local components: { Type } = {}
-
-    if a.Kind == "Union" then
-        table.move(a.Components, 1, #a.Components, 1, components)
-    else
-        components[1] = a
-    end
-
-    if b.Kind == "Union" then
-        table.move(b.Components, 1, #b.Components, 1, components)
-    else
-        table.insert(components, b)
-    end
-
-    return makeType{
+local function makeUnion(a: Type, b: Type): Type
+    return awn.simplify(makeType{
         Kind = "Union",
-        Components = components,
-    }
+        Components = { a, b },
+    })
 end
 
-local function makeIntersection(a: Type, b: Type)
-    -- TODO luau cast.
-    a = a :: any
-    b = b :: any
-
-    if a.Kind == "unknown" then
-        return b
-    elseif b.Kind == "unknown" then
-        return a
-    end
-
-    local components: { Type } = {}
-
-    if a.Kind == "Intersection" then
-        table.move(a.Components, 1, #a.Components, 1, components)
-    else
-        components[1] = a
-    end
-
-    if b.Kind == "Intersection" then
-        table.move(b.Components, 1, #b.Components, 1, components)
-    else
-        table.insert(components, b)
-    end
-
-    return makeType{
+local function makeIntersection(a: Type, b: Type): Type
+    return awn.simplify(makeType{
         Kind = "Intersection",
-        Components = components,
-    }
+        Components = { a, b },
+    })
+end
+
+local function hasUpperBound_(fty: FreeType, seen: { [FreeType]: true? })
+    if seen[fty] then
+        return false
+    end
+    seen[fty] = true
+
+    if fty.UpperBound.Kind == "Free" then
+        return hasUpperBound_(fty.UpperBound, seen)
+    else
+        return not awn.isUnknown(awn.normalize(fty.UpperBound))
+    end
+end
+
+local function hasLowerBound_(fty: FreeType, seen: { [FreeType]: true? })
+    if seen[fty] then
+        return false
+    end
+    seen[fty] = true
+
+    if fty.LowerBound.Kind == "Free" then
+        return hasLowerBound_(fty.LowerBound, seen)
+    else
+        return not awn.isNever(awn.normalize(fty.LowerBound))
+    end
+end
+
+local function hasUpperBound(fty: FreeType)
+    return hasUpperBound_(fty, {})
+end
+
+local function hasLowerBound(fty: FreeType)
+    return hasLowerBound_(fty, {})
+end
+
+local function tiebreak(a: Type, b: Type): Type
+    if a.Kind == "Free" and b.Kind == "Free" then
+        return if a.Id > b.Id then a else b
+    elseif a.Kind ~= "Free" then
+        return a
+    else
+        return b
+    end
+end
+
+local function cleanBounds(ty: Type): Type
+    if ty.Kind == "Free" then
+        if not hasUpperBound(ty) then
+            ty.UpperBound = unknownType
+        end
+
+        if not hasLowerBound(ty) then
+            ty.LowerBound = neverType
+        end
+    elseif ty.Kind == "List" then
+        cleanBounds(ty.Items)
+    end
+
+    return ty
+end
+
+local function removeType_(haystack: Type, needle: Type, seen: { [Type]: nil | true }): Type
+    if seen[haystack] then
+        return haystack
+    end
+    seen[haystack] = true
+
+    haystack = cleanBounds(haystack)
+    needle = cleanBounds(needle)
+
+    if haystack.Kind == "Free" then
+        if haystack.UpperBound == needle and haystack.LowerBound == needle then
+            log(`Effective reduction of { awn.typeToString(haystack) } to { awn.typeToString(needle) }`)
+            return cleanBounds(tiebreak(haystack, needle))
+        end
+
+        haystack.UpperBound = removeType_(haystack.UpperBound, needle, seen)
+        haystack.LowerBound = removeType_(haystack.LowerBound, needle, seen)
+
+    elseif haystack.Kind == "Union" or haystack.Kind == "Intersection" then
+        local identity = if haystack.Kind == "Union" then neverType else unknownType
+        local newComponents: { Type } = {}
+
+        -- TODO luau cast.
+        for _, component in (haystack :: UnionType).Components do
+            local new = if component == needle then identity else removeType_(component, needle, seen)
+            table.insert(newComponents, cleanBounds(new))
+        end
+
+        return makeType{
+            Kind = haystack.Kind :: "Union",
+            Components = newComponents,
+        }
+    end
+
+    return cleanBounds(haystack)
+end
+
+local function removeType(haystack, needle)
+    return removeType_(haystack, needle, {})
 end
 
 local function normalizedNever(): NormalizedType
@@ -579,6 +638,12 @@ local function union(a: NormalizedType, b: NormalizedType): NormalizedType
             end
 
             nowPending[ty] = intersect
+        end
+
+        for ty, intersect in nowPending do
+            if ty.Kind == "Free" and nowPending[ty.UpperBound] then
+                nowPending[ty] = nil
+            end
         end
 
         pending = nowPending
@@ -909,13 +974,13 @@ end
 type RequiredBoundsChange =
     | {
           read Target: Type,
-          read IntersectUpperWith: Type?,
-          read UnionLowerWith: nil,
+          read Kind: "Upper",
+          read Upper: Type,
       }
     | {
           read Target: Type,
-          read IntersectUpperWith: nil,
-          read UnionLowerWith: Type?,
+          read Kind: "Lower",
+          read Lower: Type,
       }
 
 type SubtypingVariance = "Covariant" | "Contravariant" | "Invariant"
@@ -966,21 +1031,25 @@ end
 
 local function checkBoundsConsistency(changes: { read RequiredBoundsChange }): { Type }
     local erroneousSet = {}
-    local stored = {}
+    local stored: { [Type]: { upper: Type, lower: Type }? } = {}
 
     for _, change in changes do
         assert(change.Target.Kind == "Free")
 
         local currently = stored[change.Target] or {
-            upper = change.IntersectUpperWith or change.Target.UpperBound,
-            lower = change.UnionLowerWith or change.Target.LowerBound,
+            upper = change.Target.UpperBound,
+            lower = change.Target.LowerBound,
         }
 
-        if change.IntersectUpperWith then
-            currently.upper = makeIntersection(currently.upper, change.IntersectUpperWith)
+        if change.Kind == "Upper" then
+            currently.upper = makeIntersection(currently.upper, change.Upper)
+        elseif change.Kind == "Lower" then
+            currently.lower = makeUnion(currently.lower, change.Lower)
+        elseif change.Kind == "Merge" then
+            -- TODO
+            log(`NOT IMPLEMENTED: Merge in checkBoundsConsistency`)
         else
-            assert(change.UnionLowerWith)
-            currently.lower = makeUnion(currently.lower, change.UnionLowerWith)
+            unreachable(change.Kind)
         end
 
         local consistencyResult = awn.isSubtypeOf(normalize(currently.lower), normalize(currently.upper))
@@ -1006,20 +1075,23 @@ local function applyBoundsChanges(changes: { read RequiredBoundsChange }): { Typ
     local erroneousSet = {}
 
     for _, change in changes do
-        assert(change.Target.Kind == "Free")
+        local target = change.Target
+        assert(target.Kind == "Free")
 
-        if change.IntersectUpperWith then
-            change.Target.UpperBound = makeIntersection(change.Target.UpperBound, change.IntersectUpperWith)
+        if change.Kind == "Upper" then
+            target.UpperBound = makeIntersection(target.UpperBound, change.Upper)
+        elseif change.Kind == "Lower" then
+            target.LowerBound = makeUnion(target.LowerBound, change.Lower)
         else
-            assert(change.UnionLowerWith)
-            change.Target.LowerBound = makeUnion(change.Target.LowerBound, change.UnionLowerWith)
+            unreachable(change.Kind)
         end
 
-        local consistencyResult = awn.isSubtypeOf(normalize(change.Target.LowerBound), normalize(change.Target.UpperBound))
+        assert(target.Kind == "Free")
+        local consistencyResult = awn.isSubtypeOf(normalize(target.LowerBound), normalize(target.UpperBound))
 
         if not consistencyResult.holds then
-            log(`Free type bounds mismatch for '{ awn.typeToString(change.Target) }': { consistencyResult.failedPath }`)
-            erroneousSet[change.Target] = true
+            log(`Free type bounds mismatch for '{ awn.typeToString(target) }': { consistencyResult.failedPath }`)
+            erroneousSet[target] = true
         end
     end
 
@@ -1336,36 +1408,40 @@ end
 ]]--
 
 local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResult
+    local freeChanges: { RequiredBoundsChange } = {}
+
     local bFrees = freeTypesOf(b)
     if bFrees then
-        local changes: { RequiredBoundsChange } = {}
-
         for _, free in bFrees do
-            table.insert(changes, {
+            -- TODO luau doesn't typecheck without explicit annotation.
+            local rbc: RequiredBoundsChange = {
                 Target = free,
-                UnionLowerWith = awn.normalizationToType(a),
-            })
+                Kind = "Lower",
+                Lower = awn.normalizationToType(a),
+            }
+            table.insert(freeChanges, rbc)
         end
-
-        return subtypeSuccess(changes)
     end
 
     local aFrees = freeTypesOf(a)
     if aFrees then
-        local changes: { RequiredBoundsChange } = {}
-
         -- TODO luau removing annotation causes read-write indexer mismatch error
         -- local rem = negate(concretePortionOf(a))
 
         for _, free in aFrees do
-            table.insert(changes, {
+            -- TODO luau doesn't typecheck without required annotation.
+            local rbc: RequiredBoundsChange = {
                 Target = free,
-                IntersectUpperWith = awn.normalizationToType(b),
+                Kind = "Upper",
+                Upper = awn.normalizationToType(b),
                 -- IntersectUpperWith = awn.normalizationToType(intersect(b, rem)),
-            })
+            }
+            table.insert(freeChanges, rbc)
         end
+    end
 
-        return subtypeSuccess(changes)
+    if next(freeChanges) ~= nil then
+        return subtypeSuccess(freeChanges)
     end
 
     local surpressed = a.errors or b.errors
@@ -1512,6 +1588,9 @@ type ToStringState = {
     inside: { [Type]: true? },
     recursive: { [Type]: string? },
     currentlyRecursing: Type?,
+    freeTypeDepth: number,
+    indent: string,
+    wantParens: boolean,
 }
 
 local function typeToString_(ty: Type, state: ToStringState): string
@@ -1642,53 +1721,54 @@ local function typeToString_(ty: Type, state: ToStringState): string
         str = `{ ty.Name }<{ table.concat(arguments, ", ") }>`
 
     elseif ty.Kind == "Negation" then
+        local wantedParens = state.wantParens
+        state.wantParens = true
+
         local inner = typeToString_(ty.Negated, state)
+        str = `~{ inner }`
 
-        if ty.Negated.Kind == "Union" or ty.Negated.Kind == "Intersection" then
-            str = `~({ inner })`
-        else
-            str = `~{ inner }`
+        state.wantParens = wantedParens
+
+    elseif ty.Kind == "Union" or ty.Kind == "Intersection" then
+        str = ""
+
+        local sep = if ty.Kind == "Union" then "|" else "&"
+        -- local prevdent = state.indent
+        -- state.indent ..= "    "
+
+        local wantedParens = state.wantParens
+        state.wantParens = true
+
+        if wantedParens then
+            str = "(" --.. prevdent
         end
 
-    elseif ty.Kind == "Union" then
-        local tys = table.create<<string>>(#ty.Components)
-        local length = 0
-
-        for i, c in ty.Components do
+        -- TODO luau cast.
+        for i, c in (ty :: UnionType).Components do
             local ts = typeToString_(c, state)
-            length += #ts
+            -- str ..= `\n{ state.indent } { sep } { ts }`
 
-            if c.Kind == "Union" or c.Kind == "Intersection" then
-                tys[i] = `({ ts })`
+            if i == 1 then
+                str ..= ts
             else
-                tys[i] = ts
+                str ..= ` { sep } { ts }`
             end
         end
 
-        str = table.concat(tys, if length < 24 then " | " else "\n  | ")
-
-    elseif ty.Kind == "Intersection" then
-        local tys = table.create<<string>>(#ty.Components)
-        local length = 0
-
-        for i, c in ty.Components do
-            local ts = typeToString_(c, state)
-            length += #ts
-
-            if c.Kind == "Union" or c.Kind == "Intersection" then
-                tys[i] = `({ ts })`
-            else
-                tys[i] = ts
-            end
+        if wantedParens then
+            str ..= ")" --"\n" .. prevdent .. ")\n"
         end
 
-        str = table.concat(tys, if length < 24 then " & " else "\n  & ")
+        -- state.indent = prevdent
+        state.wantParens = wantedParens
 
     elseif ty.Kind == "Free" then
         str = freeTypeName(ty)
+        str = string.rep("'", state.freeTypeDepth) .. str
 
         if not opts.HideFreeTypeBounds then
             local showedBounds = false
+            state.freeTypeDepth += 1
 
             if ty.UpperBound.Kind ~= "unknown" then
                 str ..= ` <: { typeToString_(ty.UpperBound, state) }`
@@ -1703,6 +1783,8 @@ local function typeToString_(ty: Type, state: ToStringState): string
             if showedBounds then
                 str = `({ str })`
             end
+
+            state.freeTypeDepth -= 1
         end
     else
         unreachable(ty.Kind)
@@ -1729,6 +1811,9 @@ local function typeToString_inner(ty, tsopts: ToStringOptions?)
         inside = {},
         recursive = {},
         currentlyRecursing = nil,
+        freeTypeDepth = 0,
+        indent = "",
+        wantParens = false,
     }
 
     typeToString_(ty, state)
@@ -2126,52 +2211,40 @@ type GatherFreeTypeSubstitutionsState = {
     inside: { [Type]: true? },
 }
 
-local function cleanSubstitution(ty: Type, sub: Type): Type
-    if sub.Kind == "Free" then
-        local here = sub
-        local inside: { [Type]: true? } = {}
-
-        repeat
-            inside[here] = true
-
-            local prev = here
-            here = here.UpperBound
-
-            if inside[here] then
-                -- sub = unknownType
-                print("collapsed")
-                prev.UpperBound = unknownType
-            end
-        until here.Kind ~= "Free"
-
-        here = sub
-        table.clear(inside)
-
-        repeat
-            inside[here] = true
-
-            local prev = here
-            here = here.LowerBound
-
-            if inside[here] then
-                -- sub = unknownType
-                print("collapsed")
-                prev.LowerBound = neverType
-            end
-        until here.Kind ~= "Free"
-    elseif sub.Kind == "Union" or sub.Kind == "Intersection" then
-        for _, component in sub.Components do
-            cleanSubstitution(ty, component)
-        end
+local function visitedWith(previousPolarity: Polarity, currentPolarity: Polarity)
+    if previousPolarity == "Mixed" then
+        return true
+    else
+        return previousPolarity == currentPolarity
     end
+end
 
-    return sub
+local function invert(polarity: Polarity): Polarity
+    if polarity == "Positive" then
+        return "Negative"
+    elseif polarity == "Negative" then
+        return "Positive"
+    else
+        return polarity
+    end
+end
+
+local function polarize(current: Polarity, with: Polarity): Polarity
+    if current == "Unknown" then
+        return with
+    elseif current == with then
+        return current
+    else
+        return "Mixed"
+    end
 end
 
 local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsState, ty: Type, name: string)
+    assert(state.polarity == "Positive" or state.polarity == "Negative")
     local opts = state.options
 
     if state.inside[ty] then
+        log(`gatherFreeTypeSubstitutions_: Recursion blocked: { typeToString(ty) }`)
         return
     end
     state.inside[ty] = true
@@ -2188,103 +2261,57 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
             end
         end
 
-        local previous = state.substitutions[ty]
+        if not state.polarities[ty] or not visitedWith(state.polarities[ty], state.polarity) then
+            local polarity = polarize(state.polarities[ty] or "Unknown", state.polarity)
+            local normUpper = normalize(upper)
+            local replacement
 
-        if previous and not opts.alwaysConcretize then
-            local prevPolarity = assert(state.polarities[ty])
-
-            if prevPolarity == state.polarity then
-                -- Already all ok.
-            else
-                local normUpper = normalize(upper)
-                local replacement = nil
-
-                if prevPolarity == "Mixed" then
-                    -- The previous polarity was already `Mixed`. Because we don't support generic bounds,
-                    -- set the replacement type to just the constraint.
-
-                    if isUnknown(normUpper) then
-                        -- If there's no constraint, generalize.
-                        replacement = genericType()
-                        table.insert(state.generics, replacement)
-                    else
-                        -- TODO add explanatory snippet for this branch...
-                        log(`{ typeToString(ty, { HideFreeTypeBounds = true }) } upper bound '{ typeToString(upper) }' will be clipped for intersection with '{ typeToString(previous) }'`)
-
-                        normUpper = intersect(normUpper, normalize(previous))
-                        replacement = normalizationToType(normUpper)
-                    end
+            -- When concretizing, we always want to take the lower bound.
+            if polarity == "Mixed" and not opts.alwaysConcretize then
+                -- We do not support generic constraints yet. If we have an upper bound, clip it to that bound instead.
+                if not opts.alwaysConcretize and isUnknown(normUpper) then
+                    replacement = genericType()
+                    table.insert(state.generics, replacement)
+                    log(`Introduced generic { typeToString(replacement) } for { typeToString(ty) }`)
                 else
-                    -- Again, as we don't support generic bounds yet, just set the replacement to the upper bound if there is one.
-                    if isUnknown(normUpper) then
-                        replacement = genericType()
-                        table.insert(state.generics, replacement)
-                    else
-                        log(`{ typeToString(ty, { HideFreeTypeBounds = true }) } will be clipped to its upper bound '{ typeToString(upper) }' even though it appears in a generic position`)
-
-                        replacement = upper
-                    end
+                    log(`{ typeToString(ty, { HideFreeTypeBounds = true }) } will be clipped to its upper bound '{ typeToString(upper) }' even though it appears in a generic position`)
+                    replacement = upper
+                end
+            elseif polarity == "Negative" then
+                -- No source expression = don't report.
+                if opts.expression and isNever(normUpper) then
+                    local nameCorrected = string.upper(string.sub(name, 1, 1)) .. string.sub(name, 2, #name)
+                    errorReport(`{ nameCorrected } has been reduced to never, this function is not callable with any value.`, opts.expression.Position)
                 end
 
-                replacement = cleanSubstitution(ty, replacement)
+                replacement = upper
+            else
+                if opts.alwaysConcretize and isNever(normalize(lower)) then
+                    local nameCorrected = string.upper(string.sub(name, 1, 1)) .. string.sub(name, 2, #name)
+                    errorReport(
+                        `{ nameCorrected } does not depend on any arguments and cannot be inferred from the call site.`,
+                        if opts.expression then opts.expression.Position else { Line = 1, Column = 1, Offset = 1 }
+                    )
+
+                    replacement = errorType
+                else
+                    replacement = lower
+                end
+            end
+
+            local prevReplacement = replacement
+            replacement = removeType(simplify(replacement), ty)
+
+            log(`Replacement of { typeToString(ty) } in { state.polarity } (now { polarity }) is { typeToString(prevReplacement) }, pruned to { typeToString(replacement) }`)
+
+            if replacement ~= ty then
                 state.substitutions[ty] = replacement
-                state.polarities[ty] = "Mixed"
+                state.polarities[ty] = polarity
             end
 
             state.inside[ty] = nil
-            return
+            gatherFreeTypeSubstitutions_(state, replacement, name)
         end
-
-        if state.polarity ~= "Positive" and isNever(normalize(upper)) then
-            -- No source expression = don't report.
-            if opts.expression then
-                local nameCorrected = string.upper(string.sub(name, 1, 1)) .. string.sub(name, 2, #name)
-                errorReport(`{ nameCorrected } has been reduced to never, this function is not callable with any value.`, opts.expression.Position)
-
-                state.substitutions[ty] = neverType
-            end
-        else
-            local sub = if state.polarity == "Positive" then lower else upper
-
-            --[=[
-            -- TODO
-
-            Consider:
-
-            function f(x, y)
-                x = y
-                y = x
-                return x
-            end
-
-            With the current code, the result is:
-
-            f: (t1, ('b <: t1)) -> t1
-            where t1 = ('a <: ('b <: t1))
-
-            if sub.Kind == "Free" then
-                gatherFreeTypeSubstitutions_(state, sub, name)
-
-                if state.Substitutions[sub] and state.Substitutions[sub] ~= ty then
-                    gatherFreeTypeSubstitutions_(state, state.Substitutions[sub], name)
-                    state.Substitutions[sub] = state.Substitutions[state.Substitutions[sub]]
-                end
-
-                if state.Substitutions[sub] == ty then
-                    if state.Polarity == "Positive" then
-                        sub = neverType
-                    else
-                        sub = unknownType
-                    end
-                end
-            end
-            ]=]--
-
-            state.substitutions[ty] = cleanSubstitution(ty, makeIntersection(sub, previous or unknownType))
-            log(`{ state.polarity } { typeToString(ty) } => { typeToString(state.substitutions[ty]) }`)
-        end
-
-        state.polarities[ty] = state.polarity
 
         gatherFreeTypeSubstitutions_(state, upper, name)
         gatherFreeTypeSubstitutions_(state, lower, `lower bound of { name }`)
@@ -2294,16 +2321,15 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
 
         -- Lists are invariant. Force it to be generic.
         state.polarity = "Negative"
-        gatherFreeTypeSubstitutions_(state, ty.Items, name .. "[X]")
+        gatherFreeTypeSubstitutions_(state, ty.Items, "list items of " .. name)
 
         state.polarity = "Positive"
-        gatherFreeTypeSubstitutions_(state, ty.Items, name .. "[X]")
+        gatherFreeTypeSubstitutions_(state, ty.Items, "list items of " .. name)
 
         state.polarity = prevPolarity
 
     elseif ty.Kind == "Function" then
-        local prevPolarity = state.polarity
-        state.polarity = "Positive"
+        state.polarity = invert(state.polarity)
 
         for i, param in ty.Parameters do
             gatherFreeTypeSubstitutions_(state, param, `parameter { i } of { name }`)
@@ -2311,12 +2337,10 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
 
         gatherFreeTypeSubstitutions_(state, ty.Variadic, `variadic argument type of { name }`)
 
+        state.polarity = invert(state.polarity)
         if ty.Returns then
-            state.polarity = "Negative"
             gatherFreeTypeSubstitutions_(state, ty.Returns, `return type of { name }`)
         end
-
-        state.polarity = prevPolarity
 
     elseif ty.Kind == "Union" or ty.Kind == "Intersection" then
         for i, c in (ty :: UnionType | IntersectionType).Components do -- TODO luau cast.
@@ -2374,7 +2398,7 @@ type InferenceState = {
     ReturnType: nil | Type | boolean,
 }
 
-local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBounds: boolean?): (Type, { Type }, { [Type]: Type }, { [Type]: { upper: Type, lower: Type } }?)
+local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBounds: boolean?): (Type, { Type }, { [Type]: Type }, { [Type]: { upper: Type, lower: Type }? }?)
     local initialFn = fn
     log(`Trying to instantiate '{ typeToString(initialFn) }' with '{ typeToString(callsite) }'`)
 
@@ -2398,10 +2422,10 @@ local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBoun
     end
 
     local erroneous, boundsChanges = subtypingRelation(fn, callsite, applyBounds)
-    local bounds: { [Type]: { upper: Type, lower: Type } }? = nil
+    local bounds: { [Type]: { upper: Type, lower: Type }? }? = nil
 
     if applyBounds == false then
-        local nowBounds = {}
+        local nowBounds: { [Type]: { upper: Type, lower: Type }? } = {}
 
         for _, change in boundsChanges do
             assert(change.Target.Kind == "Free")
@@ -2411,11 +2435,12 @@ local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBoun
                 lower = change.Target.LowerBound,
             }
 
-            if change.IntersectUpperWith then
-                bound.upper = makeIntersection(bound.upper, change.IntersectUpperWith)
+            if change.Kind == "Upper" then
+                bound.upper = makeIntersection(bound.upper, change.Upper)
+            elseif change.Kind == "Lower" then
+                bound.lower = makeUnion(bound.lower, change.Lower)
             else
-                assert(change.UnionLowerWith)
-                bound.lower = makeUnion(bound.lower, change.UnionLowerWith)
+                unreachable(change.Kind)
             end
 
             nowBounds[change.Target] = bound
@@ -2597,7 +2622,6 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             constrainSubtype(state, item.Position, currentItemTy, itemsTy)
         end
 
-        itemsTy = substituteAllIn(itemsTy, {}, {})
         return listType(itemsTy)
 
     elseif expr.Type == "ReadIndex" then
@@ -3578,6 +3602,8 @@ awn.normalize = normalize
 awn.isSubtypeOf = isSubtypeOf
 awn.isSupertypeOf = isSupertypeOf
 awn.isExactly = isExactly
+awn.isUnknown = isUnknown
+awn.isNever = isNever
 
 awn.intersect = intersect
 awn.negate = negate

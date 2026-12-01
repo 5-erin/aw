@@ -24,19 +24,19 @@ local function expect<T>(value: T)
 end
 
 type CheckResult = {
-    read errors: { read string },
+    read errors: { read caw.Diagnostic? },
     read localTypeEnv: { read [string]: awn.Type? },
     read localTypeAssociations: { read [string]: { read Expression: caw.Expression, read Type: awn.Type }? },
 }
 
 local function check(source): CheckResult
-    local errors: { string } = {}
+    local errors: { caw.Diagnostic } = {}
 
     local parse = caw.parse(source)
     -- TODO luau cast.
     table.move(parse.errors :: any, 1, #parse.errors, 1, errors)
 
-    local solverResult = awn.run(parse.expressions, { LogInference = false })
+    local solverResult = awn.run(source, parse.expressions, { LogInference = false })
     table.move(solverResult.typeErrors :: any, 1, #solverResult.typeErrors, #errors + 1, errors)
 
     return {
@@ -61,7 +61,8 @@ local function requireError(result: CheckResult, error: string?)
     expect(#result.errors).toBe(1, 3)
 
     if error then
-        expect(result.errors[1]).toBe(error, 3)
+        local got = assert(result.errors[1])
+        expect(got.message).toBe(error, 3)
     end
 
     return result
@@ -75,6 +76,15 @@ local function expectType(result: CheckResult, name: string)
     end
 
     return expect(awn.typeToString(var.Type))
+end
+
+local function expectError(result: CheckResult, index: number)
+    if #result.errors < index then
+        error(`FAILTEST: Too few errors, needed at least { index }, got only { #result.errors }.`, 2)
+    end
+
+    checks += 1
+    return expect(assert(result.errors[index]).message)
 end
 
 test("infer() Declaration Constant", function()
@@ -94,7 +104,7 @@ test("infer() Reference", function()
 end)
 
 test("error infer() Reference", function()
-    requireError(check("nonexistent"), "1:1: Invalid reference 'nonexistent'.")
+    requireError(check("nonexistent"), "Invalid reference 'nonexistent'.")
 end)
 
 test("infer() List empty", function()
@@ -128,11 +138,11 @@ test("infer() BinaryOperation '='", function()
 end)
 
 test("error infer() BinaryOperation '=' undefined", function()
-    requireError(check("x = 2"), "1:1: Undefined variable 'x'.")
+    requireError(check("x = 2"), "Undefined variable 'x'.")
 end)
 
 test("error infer() BinaryOperation '=' builtins", function()
-    requireError(check("print = 2"), "1:1: Cannot assign to builtins.")
+    requireError(check("print = 2"), "Cannot assign to builtins.")
 end)
 
 test("infer() BinaryOperation '=' function parameter non-free", function()
@@ -453,9 +463,9 @@ end)
 test("incomplete type alias instantiation", function()
     local result = check("type test = hi<a")
     expect(#result.errors).toBe(3)
-    expect(result.errors[1]).toBe("1:18: Expected '>', but reached end-of-file.")
-    expect(result.errors[2]).toBe("1:1: Unknown type 'a'.")
-    expect(result.errors[3]).toBe("1:1: Invalid type function 'hi'.")
+    expectError(result, 1).toBe("Expected '>', but reached end-of-file.")
+    expectError(result, 2).toBe("Unknown type 'a'.")
+    expectError(result, 3).toBe("Invalid type function 'hi'.")
 end)
 
 test("recursive parameter bounds", function()
@@ -652,7 +662,7 @@ test("isFunctionSubtypeOf() equivalent generics subtyping instantiation", functi
             let z: <A, B>(A | B) -> A = x
             let w: <C, D>(C) -> C | D = x
         ]]),
-        "3:41: Type error: '<T>(T) -> T' is not a subtype of '<A, B>(A | B) -> A'. "
+        "Type error: '<T>(T) -> T' is not a subtype of '<A, B>(A | B) -> A'. "
             .. "\n* 'T' would have to be a subtype of 'A' while being called with 'A | B'."
     )
 end)

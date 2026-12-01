@@ -340,7 +340,7 @@ if #result.errors > 0 then
     print("Parsing incomplete:")
 
     for _, err in result.errors do
-        print(err)
+        print(`{ err.span.start.line }:{ err.span.start.column }: { err.message }`)
     end
 
     print("")
@@ -358,7 +358,7 @@ print("\n--")
 if inferer == "hm" then
     inferers.hm(result.expressions, { LogInference = logInference })
 elseif inferer == "sn" then
-    inferers.sn.run(result.expressions, { LogInference = logInference, DumpResults = true })
+    inferers.sn.run(program, result.expressions, { LogInference = logInference, DumpResults = true })
 else
     unreachable(inferer)
     error(`Unreachable.`)

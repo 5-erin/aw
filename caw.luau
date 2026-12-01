@@ -125,8 +125,10 @@ type TokenData =
     | SymbolToken
     | EndOfFileToken
 
-export type Position = { Line: number, Column: number, Offset: number }
-type Token = TokenData & { Position: Position }
+export type Position = { line: number, column: number, offset: number }
+export type Span = { read start: Position, read stop: Position }
+
+type Token = TokenData & { span: Span }
 
 type ErroneousAnnotation = {
     read Kind: "Error",
@@ -202,6 +204,7 @@ export type TypeAnnotation =
     | NegationTypeAnnotation
     | UnionTypeAnnotation
     | IntersectionTypeAnnotation
+    | VariadicTypeAnnotation
 
 type FunctionParameter = {
     read Name: string,
@@ -305,9 +308,17 @@ type ExpressionData =
         read Token: string,
       }
 
-export type Expression = ExpressionData & { Position: Position }
+export type Expression = ExpressionData & { span: Span }
 
-export type ParseResult = { read errors: { read string }, read expressions: { read Expression } }
+export type Diagnostic = {
+    read message: string,
+    read span: Span,
+}
+
+export type ParseResult = {
+    read errors: { read Diagnostic },
+    read expressions: { read Expression }
+}
 
 local keywords: { read [string]: Keyword? } = {
     ["nil"] = "nil",
@@ -353,19 +364,19 @@ end
 
 local function nextToken(state: ParseState): Token
     local token = ""
-    local c = nextCharacter(state.Program, state.Position.Offset)
+    local c = nextCharacter(state.Program, state.Position.offset)
 
     while isWhitespace(c) and not isEof(c) do
-        local next, pos = nextCharacter(state.Program, state.Position.Offset)
+        local next, pos = nextCharacter(state.Program, state.Position.offset)
 
         if next == "\n" then
-            state.Position.Line += 1
-            state.Position.Column = 1
+            state.Position.line += 1
+            state.Position.column = 1
         end
 
         if isWhitespace(next) and not isEof(next) then
-            state.Position.Offset = pos
-            state.Position.Column += 1
+            state.Position.offset = pos
+            state.Position.column += 1
         end
 
         c = next
@@ -375,26 +386,26 @@ local function nextToken(state: ParseState): Token
 
     local function tk(t: TokenData): Token
         local tok: Token = t :: Token
-        tok.Position = start
+        tok.span = { start = start, stop = state.Position }
 
         return tok
     end
 
-    c, state.Position.Offset = nextCharacter(state.Program, state.Position.Offset)
-    state.Position.Column += 1
+    c, state.Position.offset = nextCharacter(state.Program, state.Position.offset)
+    state.Position.column += 1
 
     while not isWhitespace(c) and not isEof(c) do
         token ..= c
 
-        local next = string.sub(state.Program, state.Position.Offset, state.Position.Offset)
+        local next = string.sub(state.Program, state.Position.offset, state.Position.offset)
 
         if token == "-" and next == "-" then
             repeat
-                c, state.Position.Offset = nextCharacter(state.Program, state.Position.Offset)
+                c, state.Position.offset = nextCharacter(state.Program, state.Position.offset)
             until c == "\n" or isEof(c)
 
-            state.Position.Column = 1
-            state.Position.Line += 1
+            state.Position.column = 1
+            state.Position.line += 1
             return nextToken(state)
         end
 
@@ -410,13 +421,13 @@ local function nextToken(state: ParseState): Token
             break
         end
 
-        c, state.Position.Offset = next, state.Position.Offset + 1
-        state.Position.Column += 1
+        c, state.Position.offset = next, state.Position.offset + 1
+        state.Position.column += 1
     end
 
     if c == "\n" then
-        state.Position.Column = 1
-        state.Position.Line += 1
+        state.Position.column = 1
+        state.Position.line += 1
     end
 
     if tonumber((nextCharacter(token, 1))) then
@@ -436,18 +447,18 @@ local function nextToken(state: ParseState): Token
     elseif token == '"' then
         local strlit = ""
         local nextC = ""
-        nextC, state.Position.Offset = nextCharacter(state.Program, state.Position.Offset)
+        nextC, state.Position.offset = nextCharacter(state.Program, state.Position.offset)
 
         while nextC ~= '"' do
             if isEof(nextC) then
-                state.Report("Incomplete string", state)
+                state.Report("Incomplete string", { span = { start = start, stop = table.clone(state.Position) } })
                 return tk{
                     Type = "EndOfFile",
                 }
             end
 
             strlit ..= nextC
-            nextC, state.Position.Offset = nextCharacter(state.Program, state.Position.Offset)
+            nextC, state.Position.offset = nextCharacter(state.Program, state.Position.offset)
         end
 
         return tk{
@@ -476,7 +487,7 @@ local function nextToken(state: ParseState): Token
     end
 
     if #token > 0 then
-        state.Report(`Invalid syntax '{ token }'`, state)
+        state.Report(`Invalid syntax '{ token }'`, { span = { start = start, stop = table.clone(state.Position) } })
     end
 
     return tk{
@@ -517,18 +528,19 @@ type ParseState = {
     Program: string,
     Position: Position,
     FunctionDepth: number,
-    Report: (string, { Position: Position }) -> (),
+    Report: (string, { span: Span }) -> (),
 }
 
-local function ex(expr: ExpressionData, t: { Position: Position }): Expression
+local function ex(expr: ExpressionData, t: { span: Span }): Expression
     local x: Expression = expr :: Expression
-    x.Position = table.clone(t.Position)
+    x.span = table.clone(t.span)
 
     return x
 end
 
-local function invalidExpr(state, msg): Expression
-    local withPos = { Position = table.clone(state.Position) }
+local function invalidExpr(state: ParseState, msg): Expression
+    local pos = table.clone(state.Position)
+    local withPos = { span = { start = pos, stop = pos } }
     state.Report(msg, withPos)
 
     return ex({
@@ -564,7 +576,7 @@ end
 
 local function parseGenericParameterList(state: ParseState): { read GenericTypeAnnotation }
     local maybeCloser, consumeCloser = peekNextToken(state)
-    local gens = {}
+    local gens: { GenericTypeAnnotation } = {}
 
     while maybeCloser.Type ~= ">" do
         local gen = nextToken(state)
@@ -574,7 +586,7 @@ local function parseGenericParameterList(state: ParseState): { read GenericTypeA
             break
         end
 
-        table.insert(gens, { Kind = "Generic", Name = gen.Identifier })
+        table.insert(gens, { Kind = "Generic" :: "Generic", Name = gen.Identifier })
 
         consumeOptionalComma(state)
         maybeCloser, consumeCloser = peekNextToken(state)
@@ -675,7 +687,7 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
         end
 
     elseif annotation.Type == "(" then
-        local params = {}
+        local params: { TypeAnnotation } = {}
         local variadic = nil
         local definitelyFunction = false
         local parens, consumeParens = peekNextToken(state)
@@ -747,7 +759,7 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
         }
     elseif annotation.Type == "..." then
         if allowVariadic then
-            ty = { Kind = "Variadic" }
+            ty = { Kind = "Variadic" :: "Variadic" }
         else
             state.Report(`Unexpected '...', it is only valid in function parameter lists.`, annotation)
         end
@@ -823,7 +835,7 @@ local function parseBinaryOperation(state: ParseState, left: Expression, opTk: S
 
     local op = ex({
         Type = "BinaryOperation",
-        Operator = opTk.Type,
+        Operator = opTk.Type :: any,
         Left = left,
         Right = parseExpression(state, precedence + 1) or invalidExpr(state, `Got end-of-file trying to parse '{ opTk.Type }' expression.`),
     }, left)
@@ -838,9 +850,9 @@ function maybeCombineWithBinaryOperation(state: ParseState, left: Expression, pr
 
     local maybeOperator, consumeOperator = peekNextToken(state)
 
-    if operators[maybeOperator.Type] and getOperatorPrecedence(maybeOperator) >= (precedence or 0) then
+    if operators[maybeOperator.Type :: any] and getOperatorPrecedence(maybeOperator :: any) >= (precedence or 0) then
         consumeOperator()
-        return parseBinaryOperation(state, left, maybeOperator, precedence)
+        return parseBinaryOperation(state, left, maybeOperator :: any, precedence)
     else
         return left
     end
@@ -865,7 +877,7 @@ local function parseFunction(state: ParseState, token: Token): Expression
         return invalidExpr(state, `Expected opening parentheses after function prefix, got '{ tokenToString(openParenTk) }'.`)
     end
 
-    local parameters = {}
+    local parameters: { { read Name: string, read Annotation: TypeAnnotation? } } = {}
     local paramsPresent = {}
     local variadic: FunctionVariadicParameter = {
         Present = false,
@@ -1063,7 +1075,7 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
         if maybeParenthesesTk.Type == "(" then
             consumeParentheses()
 
-            local argC = nextCharacter(state.Program, state.Position.Offset)
+            local argC = nextCharacter(state.Program, state.Position.offset)
             local args = {}
 
             while argC ~= ")" do
@@ -1073,10 +1085,10 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
                 end
 
                 table.insert(args, arg)
-                argC = nextCharacter(state.Program, state.Position.Offset)
+                argC = nextCharacter(state.Program, state.Position.offset)
             end
 
-            state.Position.Offset += 1 -- skip parens
+            state.Position.offset += 1 -- skip parens
 
             left = ex({
                 Type = "Call",
@@ -1136,7 +1148,7 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
         return maybeCombineWithBinaryOperation(state, constant, precedence)
     elseif token.Type == "," then
         -- TODO check
-        state.Position.Offset += 1
+        state.Position.offset += 1
         return parseExpression(state)
     elseif operators[token.Type] then
         if token.Type == "-" or token.Type == "#" then
@@ -1148,8 +1160,8 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
                 consumeNext()
 
                 inner = parseExpression(state) or invalidExpr(state, `Got end-of-file parsing '{ tokenToString(token) }' expression after parentheses.`)
-                state.Position.Offset += 1 -- skip closing parens
-                state.Position.Column += 1
+                state.Position.offset += 1 -- skip closing parens
+                state.Position.column += 1
             elseif nextTk.Type == "..." then
                 if token.Type == "#" then
                     consumeNext()
@@ -1246,17 +1258,20 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
 end
 
 function caw.parse(program: string): ParseResult
-    local errors: { string } = {}
+    local errors: { Diagnostic } = {}
     local state: ParseState = {
         Program = program,
         Position = {
-            Line = 1,
-            Column = 1,
-            Offset = 1,
+            line = 1,
+            column = 1,
+            offset = 1,
         },
         FunctionDepth = 0,
-        Report = function(s, e)
-            table.insert(errors, `{ e.Position.Line }:{ e.Position.Column }: { s }`)
+        Report = function(message, on)
+            table.insert(errors, {
+                message = message,
+                span = on.span
+            })
         end,
     }
 
@@ -1398,7 +1413,7 @@ local function evaluate(expr: Expression): Value?
     assert(expr.Type ~= "InvalidSyntax")
 
     local function fail(msg): never
-        error(`{ expr.Position.Line }:{ expr.Position.Column }: { msg }`)
+        error(`{ expr.span.start.line }:{ expr.span.start.column }: { msg }`)
     end
 
     if expr.Type == "Declaration" then

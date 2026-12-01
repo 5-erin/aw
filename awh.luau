@@ -150,7 +150,7 @@ local function exprToStringShallow(expr: caw.Expression)
 end
 
 local function errorReport(msg, expr: caw.Expression)
-    print(`{ expr.Position.Line }:{ expr.Position.Column } - { exprToStringShallow(expr) }: { msg }`)
+    print(`{ expr.span.start.line }:{ expr.span.start.column } - { exprToStringShallow(expr) }: { msg }`)
     return errorType()
 end
 
@@ -477,9 +477,9 @@ local function unify(a: Type, b: Type, expr: caw.Expression, depth: number?): bo
     if not success then
         -- Leaving the unification trail as diagnostics is bad.
         if depth > 1 then
-            print(`{ expr.Position.Line }:{ expr.Position.Column }: { typeToString(a) } is not { typeToString(b) }, so`)
+            print(`{ expr.span.start.line }:{ expr.span.start.column }: { typeToString(a) } is not { typeToString(b) }, so`)
         else
-            print(`{ expr.Position.Line }:{ expr.Position.Column }: { typeToString(a) } is not { typeToString(b) }.`)
+            print(`{ expr.span.start.line }:{ expr.span.start.column }: { typeToString(a) } is not { typeToString(b) }.`)
         end
     end
 
@@ -610,6 +610,8 @@ local function infer_(expr: caw.Expression, state: InferenceState): Type
             else
                 return errorType() -- Error would've already been reported by parser
             end
+        elseif expr.Operator == "#" then
+            return errorReport(`'#' is only valid as a unary operator.`, expr)
         else
             unreachable(expr.Operator)
             error(`Unreachable.`)
@@ -861,7 +863,7 @@ local function writeInferenceLogs()
 
     local function logInferenceStep(step: InferenceStep, indent: string?)
         indent = indent or ""
-        print(`{ indent }Infer { step.Source.Position.Line }:{ step.Source.Position.Column }:{ exprToStringShallow(step.Source) }.`)
+        print(`{ indent }Infer { step.Source.span.start.line }:{ step.Source.span.start.column }:{ exprToStringShallow(step.Source) }.`)
 
         for _, unification in step.Unifications do
             logUnificationStep(unification, indent .. "  ")

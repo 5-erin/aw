@@ -3001,15 +3001,27 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
                     applyBoundsChanges(changes)
                 end
 
-                return normalizationToType(component.returns)
+                local returns = normalizationToType(component.returns)
+
+                if returns.Kind == "Unit" and expected then
+                    return errorReport(`Function returns no value.`, expr.Position)
+                else
+                    return returns
+                end
             end
         end
 
         if #normFn.functions.components == 1 then
             errorReport(failed[1], expr.Position)
 
-            local returns = normFn.functions.components[1].returns
-            return normalizationToType(returns)
+            local returnsNorm = normFn.functions.components[1].returns
+            local returns = normalizationToType(returnsNorm)
+
+            if returns.Kind == "Unit" and expected then
+                return errorReport(`Function returns no value.`, expr.Position)
+            else
+                return returns
+            end
         end
 
         local function overloadResolutionFailed(normError)

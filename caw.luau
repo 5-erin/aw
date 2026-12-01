@@ -351,25 +351,26 @@ local function isEof(c: string)
     return c == ""
 end
 
-local function isSeparator(c: string)
-    return isEof(c) or isWhitespace(c) or c == ";" or c == '"' or symbols[c]
-end
-
 local function nextToken(state: ParseState): Token
     local token = ""
-    local c
+    local c = nextCharacter(state.Program, state.Position.Offset)
 
-    repeat
-        c, state.Position.Offset = nextCharacter(state.Program, state.Position.Offset)
-        state.Position.Column += 1
+    while isWhitespace(c) and not isEof(c) do
+        local next, pos = nextCharacter(state.Program, state.Position.Offset)
 
-        if c == "\n" then
+        if next == "\n" then
             state.Position.Line += 1
             state.Position.Column = 1
         end
-    until not isWhitespace(c)
 
-    state.Position.Column += 1
+        if isWhitespace(next) and not isEof(next) then
+            state.Position.Offset = pos
+            state.Position.Column += 1
+        end
+
+        c = next
+    end
+
     local start = table.clone(state.Position)
 
     local function tk(t: TokenData): Token
@@ -379,42 +380,43 @@ local function nextToken(state: ParseState): Token
         return tok
     end
 
-    if isSeparator(c) then
-        local next, pos = nextCharacter(state.Program, state.Position.Offset)
+    c, state.Position.Offset = nextCharacter(state.Program, state.Position.Offset)
+    state.Position.Column += 1
 
-        if next == "=" or (next == "-" and c == "-")
-            or (next == "/" and c == "/")
-            or next == ">" and c == "-"
-        then
-            token = c .. next
-            state.Position.Offset = pos
-        else
-            token = c
-        end
+    while not isWhitespace(c) and not isEof(c) do
+        token ..= c
 
-        if token == "--" then
+        local next = string.sub(state.Program, state.Position.Offset, state.Position.Offset)
+
+        if token == "-" and next == "-" then
             repeat
-                next, pos = nextCharacter(state.Program, state.Position.Offset)
-                state.Position.Offset = pos
-            until next == "\n" or isEof(next)
+                c, state.Position.Offset = nextCharacter(state.Program, state.Position.Offset)
+            until c == "\n" or isEof(c)
 
             state.Position.Column = 1
             state.Position.Line += 1
             return nextToken(state)
         end
-    else
-        local before = state.Position.Offset
 
-        repeat
-            token ..= c
-            before = state.Position.Offset
-            c, state.Position.Offset = nextCharacter(state.Program, state.Position.Offset)
-        until isSeparator(c)
-            -- TODO luau cast.
-            or (symbols[token :: any] and nextCharacter(state.Program, state.Position.Offset - 1) ~= ".")
-            or (tonumber(token) and not tonumber(c) and c ~= ".")
+        if token == '"' then
+            break
+        end
 
-        state.Position.Offset = before
+        if symbols[token :: any] and not symbols[token .. next :: any] then -- TODO luau cast.
+            break
+        end
+
+        if symbols[next :: any] and not symbols[c .. next :: any] then
+            break
+        end
+
+        c, state.Position.Offset = next, state.Position.Offset + 1
+        state.Position.Column += 1
+    end
+
+    if c == "\n" then
+        state.Position.Column = 1
+        state.Position.Line += 1
     end
 
     if tonumber((nextCharacter(token, 1))) then

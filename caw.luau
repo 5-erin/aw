@@ -383,10 +383,11 @@ local function nextToken(state: ParseState): Token
     end
 
     local start = table.clone(state.Position)
+    local stop = start
 
     local function tk(t: TokenData): Token
         local tok: Token = t :: Token
-        tok.span = { start = start, stop = state.Position }
+        tok.span = { start = start, stop = stop }
 
         return tok
     end
@@ -425,6 +426,8 @@ local function nextToken(state: ParseState): Token
         state.Position.column += 1
     end
 
+    stop = table.clone(state.Position)
+
     if c == "\n" then
         state.Position.column = 1
         state.Position.line += 1
@@ -448,6 +451,7 @@ local function nextToken(state: ParseState): Token
         local strlit = ""
         local nextC = ""
         nextC, state.Position.offset = nextCharacter(state.Program, state.Position.offset)
+        state.Position.column += 1
 
         while nextC ~= '"' do
             if isEof(nextC) then
@@ -459,8 +463,10 @@ local function nextToken(state: ParseState): Token
 
             strlit ..= nextC
             nextC, state.Position.offset = nextCharacter(state.Program, state.Position.offset)
+            state.Position.column += 1
         end
 
+        stop = table.clone(state.Position)
         return tk{
             Type = "Literal",
             Literal = {
@@ -927,7 +933,7 @@ local function parseFunction(state: ParseState, token: Token): Expression
 
     state.FunctionDepth += 1
 
-    local body = parseBody(state)
+    local body, endTk = parseBody(state)
 
     state.FunctionDepth -= 1
 
@@ -941,7 +947,7 @@ local function parseFunction(state: ParseState, token: Token): Expression
             ReturnAnnotation = returnTypeAnnotation,
             Body = body,
         },
-    }, token)
+    }, { span = { start = token.span.start, stop = endTk.span.stop } })
 end
 
 function parseExpression(state: ParseState, precedence: number?): Expression?
@@ -1211,7 +1217,7 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
         return ex({
             Type = "List",
             List = items,
-        }, token)
+        }, { span = { start = token.span.start, stop = table.clone(state.Position) } })
 
     elseif token.Type == "..." then
         local selectorTk, consumeSelector = peekNextToken(state)

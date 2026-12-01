@@ -328,6 +328,63 @@ if select("#", ...) > 0 then
     end
 end
 
+local function renderCodeSnippet(err: caw.Diagnostic)
+    -- abc
+    -- cba
+
+    local beforeNewline = #program - (string.find(string.reverse(program), "\n", #program - err.span.start.offset + 1) or #program)
+    local afterNewline = string.find(program, "\n", err.span.stop.offset) or #program
+
+    local prevLine = #program - (string.find(string.reverse(program), "\n", #program - beforeNewline + 1) or #program) + 1
+    local nextLine = string.find(program, "\n", afterNewline + 1) or #program
+
+    local firstLine = string.sub(program, prevLine, beforeNewline)
+    print(firstLine)
+
+    local spanning = string.sub(program, beforeNewline + 1, afterNewline)
+
+    local lines = string.split(spanning, "\n")
+
+    for i, line in lines do
+        print(line)
+
+        local length
+        local push
+
+        if i == 1 then
+            length = if #lines == 1 then err.span.stop.column - err.span.start.column else #line - err.span.start.column + 2
+            push = err.span.start.column - 1
+        elseif i == #lines then
+            length = #line - err.span.stop.column
+            push = 0
+        else
+            local empty = string.find(line, "%S") or 1
+            length = #line - empty + 1
+            push = empty - 1
+        end
+
+        if length > 0 then
+            print(`{ string.rep(" ", push) }{ string.rep("-", length) }`)
+        end
+    end
+
+    local lastLine = string.sub(program, afterNewline + 1, nextLine)
+    print(lastLine)
+
+    print("")
+end
+
+local function logErrors(errors: { read caw.Diagnostic? })
+    -- TODO annotation?
+    for _, err in errors do
+        print(`{ err.span.start.line }:{ err.span.start.column }: { err.message }`)
+
+        if err.span.start.offset ~= 1 or err.span.stop.offset ~= 1 then
+            renderCodeSnippet(err)
+        end
+    end
+end
+
 local result = caw.parse(program)
 
 if printAst then
@@ -339,9 +396,7 @@ end
 if #result.errors > 0 then
     print("Parsing incomplete:")
 
-    for _, err in result.errors do
-        print(`{ err.span.start.line }:{ err.span.start.column }: { err.message }`)
-    end
+    logErrors(result.errors)
 
     print("")
 else
@@ -358,7 +413,11 @@ print("\n--")
 if inferer == "hm" then
     inferers.hm(result.expressions, { LogInference = logInference })
 elseif inferer == "sn" then
-    inferers.sn.run(program, result.expressions, { LogInference = logInference, DumpResults = true })
+    local solveResult = inferers.sn.run(program, result.expressions, { LogInference = logInference, DumpResults = true })
+
+    if #solveResult.typeErrors > 0 then
+        logErrors(solveResult.typeErrors)
+    end
 else
     unreachable(inferer)
     error(`Unreachable.`)

@@ -2905,7 +2905,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
 
     elseif expr.Type == "Return" then
         local ty = if expr.Return then infer(state, expr.Return, state.returns) else unitType
-        constrainSubtype(state, expr.span, ty, state.returns)
+        constrainSubtype(state, if expr.Return then expr.Return.span else expr.span, ty, state.returns)
         state.explicitlyReturns = true
 
         -- The evaluation of `return` is not observable (e.g. `let x = return 5`).
@@ -3437,13 +3437,6 @@ function awn.check(inferred: Type, annotation: Type, span: caw.Span)
 end
 
 local function dumpResults(state: InferenceState)
-    print("")
-
-    -- TODO annotation?
-    for _, diag in typeErrors do
-        print(`{ diag.span.start.line }:{ diag.span.start.column }: { diag.message }`)
-    end
-
     print("")
 
     for _, k in typeAssociationsOrdered do

@@ -288,38 +288,38 @@ local function makeIntersection(a: Type, b: Type): Type
     })
 end
 
-local function hasUpperBound_(fty: FreeType, seen: { [FreeType]: true? })
+local function actualUpperBound_(fty: FreeType, seen: { [FreeType]: true? })
     if seen[fty] then
-        return false
+        return unknownType
     end
     seen[fty] = true
 
     if fty.UpperBound.Kind == "Free" then
-        return hasUpperBound_(fty.UpperBound, seen)
+        return actualUpperBound_(fty.UpperBound, seen)
     else
-        return not awn.isUnknown(awn.normalize(fty.UpperBound))
+        return fty.UpperBound
     end
 end
 
-local function hasLowerBound_(fty: FreeType, seen: { [FreeType]: true? })
+local function actualLowerBound_(fty: FreeType, seen: { [FreeType]: true? })
     if seen[fty] then
-        return false
+        return neverType
     end
     seen[fty] = true
 
     if fty.LowerBound.Kind == "Free" then
-        return hasLowerBound_(fty.LowerBound, seen)
+        return actualLowerBound_(fty.LowerBound, seen)
     else
-        return not awn.isNever(awn.normalize(fty.LowerBound))
+        return fty.LowerBound
     end
 end
 
-local function hasUpperBound(fty: FreeType)
-    return hasUpperBound_(fty, {})
+local function actualUpperBound(fty: FreeType)
+    return actualUpperBound_(fty, {})
 end
 
-local function hasLowerBound(fty: FreeType)
-    return hasLowerBound_(fty, {})
+local function actualLowerBound(fty: FreeType)
+    return actualLowerBound_(fty, {})
 end
 
 local function tiebreak(a: Type, b: Type): Type
@@ -334,13 +334,8 @@ end
 
 local function cleanBounds(ty: Type): Type
     if ty.Kind == "Free" then
-        if not hasUpperBound(ty) then
-            ty.UpperBound = unknownType
-        end
-
-        if not hasLowerBound(ty) then
-            ty.LowerBound = neverType
-        end
+        ty.UpperBound = actualUpperBound(ty)
+        ty.LowerBound = actualLowerBound(ty)
     elseif ty.Kind == "List" then
         cleanBounds(ty.Items)
     end
@@ -352,10 +347,9 @@ local function removeType_(haystack: Type, needle: Type, seen: { [Type]: nil | t
     if seen[haystack] then
         return haystack
     end
-    seen[haystack] = true
 
+    seen[haystack] = true
     haystack = cleanBounds(haystack)
-    needle = cleanBounds(needle)
 
     if haystack.Kind == "Free" then
         if haystack.UpperBound == needle and haystack.LowerBound == needle then
@@ -1444,19 +1438,6 @@ end
 local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResult
     local freeChanges: { RequiredBoundsChange } = {}
 
-    local bFrees = freeTypesOf(b)
-    if bFrees then
-        for _, free in bFrees do
-            -- TODO luau doesn't typecheck without explicit annotation.
-            local rbc: RequiredBoundsChange = {
-                Target = free,
-                Kind = "Lower",
-                Lower = awn.normalizationToType(a),
-            }
-            table.insert(freeChanges, rbc)
-        end
-    end
-
     local aFrees = freeTypesOf(a)
     if aFrees then
         -- TODO luau removing annotation causes read-write indexer mismatch error
@@ -1469,6 +1450,19 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
                 Kind = "Upper",
                 Upper = awn.normalizationToType(b),
                 -- IntersectUpperWith = awn.normalizationToType(intersect(b, rem)),
+            }
+            table.insert(freeChanges, rbc)
+        end
+    end
+
+    local bFrees = freeTypesOf(b)
+    if bFrees then
+        for _, free in bFrees do
+            -- TODO luau doesn't typecheck without explicit annotation.
+            local rbc: RequiredBoundsChange = {
+                Target = free,
+                Kind = "Lower",
+                Lower = awn.normalizationToType(a),
             }
             table.insert(freeChanges, rbc)
         end
@@ -2303,8 +2297,10 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
             end
         end
 
-        if not state.polarities[ty] or not visitedWith(state.polarities[ty], state.polarity) then
-            local polarity = polarize(state.polarities[ty] or "Unknown", state.polarity)
+        local prevPolarity = state.polarities[ty] or "Unknown"
+
+        if not state.polarities[ty] or not visitedWith(prevPolarity, state.polarity) then
+            local polarity = polarize(prevPolarity, state.polarity)
             local normUpper = normalize(upper)
             local replacement
 
@@ -2363,9 +2359,6 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
             state.inside[ty] = nil
             gatherFreeTypeSubstitutions_(state, replacement, name)
         end
-
-        gatherFreeTypeSubstitutions_(state, upper, name)
-        gatherFreeTypeSubstitutions_(state, lower, `lower bound of { name }`)
 
     elseif ty.Kind == "List" then
         local prevPolarity = state.polarity
@@ -2441,12 +2434,9 @@ local function gatherFreeTypeSubstitutions(opts: GatherFreeTypeSubstitutionsOpti
 end
 
 type InferenceState = {
-    Variadic: Type?,
-    -- `true` = We're inferring a return type, but we haven't come across a `return` yet.
-    -- `false`= Function is explicitly annotated as returning no value.
-    -- `Type` = `FreeType`: We're currently inferring a return type.
-    -- `Type` = Other: The return type was explicitly annotated.
-    ReturnType: nil | Type | boolean,
+    variadic: Type,
+    returns: Type,
+    explicitlyReturns: boolean,
 }
 
 local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBounds: boolean?): (Type, { Type }, { [Type]: Type }, { [Type]: { upper: Type, lower: Type }? }?)
@@ -2640,7 +2630,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         -- TODO luau type error on `ty` when `anno or` is removed
         localTypeAssociations[expr.Declaration.Name] = {
             Expression = expr,
-            Type = anno or ty or errorType
+            Type = anno or ty
         }
         table.insert(typeAssociationsOrdered, expr.Declaration.Name)
 
@@ -2796,44 +2786,66 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             }
         end
 
+        local prevVarTy = state.variadic
+        local prevRetTy = state.returns
+        local prevExplicitlyReturns = state.explicitlyReturns
+
+        if expr.Function.ReturnAnnotation then
+            state.returns = typeAnnotationToType(expr.Position, expr.Function.ReturnAnnotation)
+        elseif expected and expected.Kind == "Function" then
+            if expected.Returns == nil then
+                state.returns = unitType
+            else
+                state.returns = expected.Returns
+            end
+        else
+            state.returns = freeType()
+        end
+
+        if expr.Function.Variadic.Present then
+            state.variadic = freeType()
+        else
+            state.variadic = neverType
+        end
+
+        state.explicitlyReturns = false
+
+        local fnTy = functionType(gens, params, state.variadic, state.returns)
+
         if expr.Function.Name then
             localTypeAssociations[expr.Function.Name] = {
-                Type = functionType({}, params, neverType, freeType()),
+                Type = fnTy,
                 Expression = expr,
             }
 
             table.insert(typeAssociationsOrdered, expr.Function.Name)
         end
 
-        local prevVarTy = state.Variadic
-        local prevRetTy = state.ReturnType
-
-        if expr.Function.ReturnAnnotation then
-            state.ReturnType = typeAnnotationToType(expr.Position, expr.Function.ReturnAnnotation)
-        elseif expected and expected.Kind == "Function" then
-            if expected.Returns == nil then
-                state.ReturnType = false
-            else
-                state.ReturnType = expected.Returns
-            end
-        else
-            state.ReturnType = true
-        end
-
-        if expr.Function.Variadic.Present then
-            state.Variadic = freeType()
-        else
-            state.Variadic = nil
-        end
-
         for _, expr in expr.Function.Body do
             infer(state, expr)
         end
 
-        local retTy = state.ReturnType
-        local varTy = state.Variadic
-        state.ReturnType = prevRetTy
-        state.Variadic = prevVarTy
+        local retTy = state.returns
+        local varTy = state.variadic
+        local explicitlyReturns = state.explicitlyReturns
+        state.returns = prevRetTy
+        state.variadic = prevVarTy
+        state.explicitlyReturns = prevExplicitlyReturns
+
+        if not explicitlyReturns then
+            constrainSubtype(state, expr.Position, unitType, retTy)
+        end
+
+        local oldFunction = fnTy
+
+        fnTy = functionType(gens, params, varTy, if typeof(retTy) == "table" then retTy else unitType)
+
+        -- TODO: Doesn't work, we would need to replace `oldFunction` with the substitution of `fnTy`, not `fnTy` itself,
+        -- or modify the types in-place, or have some kind of indirection...
+
+        -- We need to handle functions returning themselves (e.g. `function f() return f end`. Type should be `t1 where t1 = () -> t1`).
+        -- The inner `f` is the temporary `oldFunction` type.
+        fnTy = substituteAllIn(fnTy, { [oldFunction] = fnTy })
 
         local generalizerOptions: GatherFreeTypeSubstitutionsOptions = {
             expression = expr,
@@ -2841,10 +2853,8 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             polarity = "Positive",
         }
 
-        local functionType = functionType(gens, params, varTy or neverType, if typeof(retTy) == "table" then retTy else unitType)
-
-        log(`{ expr.Position.Line }:{ expr.Position.Column }: Eliminating free types: { typeToString(functionType) }`)
-        local generalization = gatherFreeTypeSubstitutions(generalizerOptions, functionType, "function")
+        log(`{ expr.Position.Line }:{ expr.Position.Column }: Eliminating free types: { typeToString(fnTy) }`)
+        local generalization = gatherFreeTypeSubstitutions(generalizerOptions, fnTy, "function")
 
         if logInference then
             log("Free type substitutions:")
@@ -2860,7 +2870,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             inside = {},
         }
 
-        functionType = substituteAllIn_(functionType, substitutor)
+        fnTy = substituteAllIn_(fnTy, substitutor)
         table.move(generalization.generics, 1, #generalization.generics, #gens + 1, gens)
 
         -- Trim unused generics, e.g. `let x = function(f, y) return f(y) end`.
@@ -2876,55 +2886,22 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
 
         if expr.Function.Name then
             localTypeAssociations[expr.Function.Name] = {
-                Type = functionType,
+                Type = fnTy,
                 Expression = expr,
             }
         end
 
         log("")
-        return functionType
+        return fnTy
 
     elseif expr.Type == "Return" then
-        local retTy = state.ReturnType
+        local ty = if expr.Return then infer(state, expr.Return, state.returns) else unitType
+        constrainSubtype(state, expr.Position, ty, state.returns)
+        state.explicitlyReturns = true
 
-        if retTy == true then
-            local inferred = expr.Return and infer(state, expr.Return, freeType())
+        -- The evaluation of `return` is not observable (e.g. `let x = return 5`).
+        return neverType
 
-            if inferred then
-                state.ReturnType = freeType(
-                    unknownType,
-                    inferred
-                )
-            else
-                state.ReturnType = nil
-            end
-
-            assert(state.ReturnType ~= true)
-            assert(state.ReturnType ~= false)
-            return state.ReturnType or unitType
-
-        elseif retTy ~= nil then
-            if expr.Return then
-                if retTy == false then
-                    return errorReport(`Function is annotated as returning no value, but returning a value here.`, expr.Position)
-                else
-                    local thisRet = infer(state, expr.Return)
-
-                    if thisRet then
-                        constrainSubtype(state, expr.Position, thisRet, retTy)
-                        return retTy
-                    end
-                end
-            else
-                if retTy ~= false then
-                    return errorReport(`Expected to return '{ typeToString(retTy) }', but not returning anything here.`, expr.Position)
-                end
-            end
-
-            return unitType
-        else
-            return errorReport(`Cannot 'return' outside of functions.`, expr.Position)
-        end
     elseif expr.Type == "Call" then
         local fn = typeAssociations[expr.Call.Identifier] or localTypeAssociations[expr.Call.Identifier]
 
@@ -2938,8 +2915,8 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
 
         for i, a in expr.Call.Arguments do
             if a.Type == "VariadicArguments" then
-                if state.Variadic then
-                    variadic = state.Variadic
+                if state.variadic.Kind ~= "never" then
+                    variadic = state.variadic
                 else
                     errorReport(`Cannot use '...' outside of functions.`, a.Position)
                 end
@@ -2962,7 +2939,10 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
                 assert(free.Kind == "Free")
 
                 local target = if gen then `'{ awn.typeToString(gen) }'` else "Argument"
-                errorReport(`{ target } was expected to be '{ awn.typeToString(free.UpperBound) }' when returning, but was called in a way that it would be '{ awn.typeToString(free.LowerBound) }'.`, expr.Position)
+                errorReport(
+                    `{ target } was expected to be '{ awn.typeToString(free.UpperBound) }' when returning, but was called in a way that it would be '{ awn.typeToString(free.LowerBound) }'.`,
+                    expr.Position
+                )
             end
 
             return errorType
@@ -3108,28 +3088,23 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         return result
 
     elseif expr.Type == "VariadicArguments" then
-        if state.Variadic then
-            return state.Variadic
+        if state.variadic.Kind ~= "never" then
+            return state.variadic
         else
             return errorReport(`Function does not have a variadic.`, expr.Position)
         end
     elseif expr.Type == "VariadicSelection" then
-        if state.Variadic then
+        if state.variadic.Kind ~= "never" then
             local selector = infer(state, expr.Selection)
+            constrainSubtype(state, expr.Selection.Position, selector, numberType)
 
-            if selector then
-                constrainSubtype(state, expr.Selection.Position, selector, numberType)
-            else
-                errorReport(`Tried to select with expression that returns no value.`, expr.Selection.Position)
-            end
-
-            return state.Variadic
+            return state.variadic
         else
             return errorReport(`Function does not have a variadic.`, expr.Position)
         end
 
     elseif expr.Type == "VariadicLength" then
-        if not state.Variadic then
+        if state.variadic.Kind == "never" then
             errorReport(`Function does not have a variadic.`, expr.Position)
         end
 
@@ -3496,7 +3471,9 @@ function awn.run(expressions: { read caw.Expression }, options: { read LogInfere
     logInference = options.LogInference
 
     local state: InferenceState = {
-        ReturnType = nil,
+        variadic = neverType, -- Top-level scope receives no arguments.
+        returns = unitType,   -- Top-level scope cannot return anything.
+        explicitlyReturns = false,
     }
 
     for _, expr in expressions do

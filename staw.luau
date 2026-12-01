@@ -676,6 +676,7 @@ end)
 test("intersection of generics", function()
     expectType(requireNoErrors(check([[
         function f<T>(): simplify<T & T>
+            return valuenever
         end
     ]])), "f").toBe("<T>() -> T")
 end)
@@ -707,8 +708,7 @@ test("bad recursive bounds", function()
     ]]))
 
     expectType(result, "a").toBe("(unknown, unknown) -> ()")
-    -- TODO PROVISIONAL
-    expectType(result, "b").toBe("<V>(V, unknown) -> V")
+    expectType(result, "b").toBe("<V>(V, V) -> V")
     expectType(result, "c").toBe("<V>(V, V) -> V")
     expectType(result, "d").toBe("<V>(V, V) -> { V }")
 end)

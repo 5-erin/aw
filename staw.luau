@@ -24,6 +24,7 @@ local function expect<T>(value: T)
 end
 
 type CheckResult = {
+    read source: string,
     read errors: { read caw.Diagnostic? },
     read localTypeEnv: { read [string]: awn.Type? },
     read localTypeAssociations: { read [string]: { read Expression: caw.Expression, read Type: awn.Type }? },
@@ -40,6 +41,7 @@ local function check(source): CheckResult
     table.move(solverResult.typeErrors :: any, 1, #solverResult.typeErrors, #errors + 1, errors)
 
     return {
+        source = source,
         errors = errors,
         localTypeEnv = solverResult.localTypeEnv,
         localTypeAssociations = solverResult.localTypeAssociations,
@@ -50,19 +52,36 @@ local function requireNoErrors(result: CheckResult)
     checks += 1
 
     if #result.errors > 0 then
-        -- TODO luau cast.
-        error(`FAILTEST: Got { #result.errors } error(s):\n* { table.concat(result.errors :: any, "\n* ") }`, 2)
+        local str = `FAILTEST: Got { #result.errors } error(s):\n`
+        caw.logErrors(result.source, result.errors, function(s)
+            str ..= s .. "\n"
+        end)
+
+        error(str, 2)
     end
 
     return result
 end
 
-local function requireError(result: CheckResult, error: string?)
-    expect(#result.errors).toBe(1, 3)
+local function requireError(result: CheckResult, err: string?)
+    checks += 1
 
-    if error then
+    if #result.errors ~= 1 then
+        if #result.errors == 0 then
+            error(`FAILTEST: Expected 1 error, but got none.`, 2)
+        else
+            local str = `FAILTEST: Expected only 1 error, but got { #result.errors }:\n`
+            caw.logErrors(result.source, result.errors, function(s)
+                str ..= s .. "\n"
+            end)
+
+            error(str, 2)
+        end
+    end
+
+    if err then
         local got = assert(result.errors[1])
-        expect(got.message).toBe(error, 3)
+        expect(got.message).toBe(err, 3)
     end
 
     return result

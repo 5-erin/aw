@@ -102,7 +102,7 @@ local function exprToStringShallow(expr: caw.Expression)
     elseif expr.Type == "UnaryOperation" then
         return `{ expr.Operator }{ exprToStringShallow(expr.Operand) }`
     elseif expr.Type == "Call" then
-        return `{ expr.Call.Identifier }(`
+        return `{ exprToStringShallow(expr.Call.Subject) }(`
     elseif expr.Type == "Constant" then
         if expr.Constant.Type == "string" then
             return `"{ expr.Constant.Value }"`
@@ -673,13 +673,9 @@ local function infer_(expr: caw.Expression, state: InferenceState): Type
         return result
 
     elseif expr.Type == "Call" then
-        local fnTy = typeAssociations[expr.Call.Identifier]
-
-        if not fnTy then
-            return errorReport(`Unknown function '{ expr.Call.Identifier }'.`, expr)
-        end
-
+        local fnTy = infer(expr.Call.Subject, state)
         fnTy = fresh(fnTy, state.NonGeneric)
+
         local argTys = table.create<<Type>>(#expr.Call.Arguments)
 
         for i, a in expr.Call.Arguments do

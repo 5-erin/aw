@@ -236,7 +236,7 @@ type ExpressionData =
     | {
         read Type: "Call",
         read Call: {
-            read Identifier: string,
+            read Subject: Expression,
             read Arguments: { read Expression },
         },
       }
@@ -534,10 +534,10 @@ type ParseState = {
     Program: string,
     Position: Position,
     FunctionDepth: number,
-    Report: (string, { span: Span }) -> (),
+    Report: (string, { read span: Span }) -> (),
 }
 
-local function ex(expr: ExpressionData, t: { span: Span }): Expression
+local function ex(expr: ExpressionData, t: { read span: Span }): Expression
     local x: Expression = expr :: Expression
     x.span = table.clone(t.span)
 
@@ -838,13 +838,14 @@ local function parseBinaryOperation(state: ParseState, left: Expression, opTk: S
     end
 
     local precedence = getOperatorPrecedence(opTk)
+    local right = parseExpression(state, precedence + 1) or invalidExpr(state, `Got end-of-file trying to parse '{ opTk.Type }' expression.`)
 
     local op = ex({
         Type = "BinaryOperation",
         Operator = opTk.Type :: any,
         Left = left,
-        Right = parseExpression(state, precedence + 1) or invalidExpr(state, `Got end-of-file trying to parse '{ opTk.Type }' expression.`),
-    }, left)
+        Right = right,
+    }, { span = { start = left.span.start, stop = right.span.stop } })
 
     return maybeCombineWithBinaryOperation(state, op, prevPrecedence)
 end
@@ -862,6 +863,73 @@ function maybeCombineWithBinaryOperation(state: ParseState, left: Expression, pr
     else
         return left
     end
+end
+
+local function parseCall(state: ParseState, subject: Expression): Expression
+    local argC = nextCharacter(state.Program, state.Position.offset)
+    local args: { Expression } = {}
+
+    while argC ~= ")" do
+        local arg = parseExpression(state)
+        if not arg then
+            return invalidExpr(state, `Got end-of-file trying to parse function argument.`)
+        end
+
+        table.insert(args, arg)
+        argC = nextCharacter(state.Program, state.Position.offset)
+    end
+
+    state.Position.offset += 1 -- skip parens
+
+    return ex({
+        Type = "Call",
+        Call = {
+            Subject = subject,
+            Arguments = args,
+        },
+    }, { span = { start = subject.span.start, stop = table.clone(state.Position) } })
+end
+
+local function parsePostExpression(state: ParseState, primary: Expression, precedence: number?): Expression
+    local expr = primary
+
+    local after, consumeAfter = peekNextToken(state)
+
+    if after.Type == "(" then
+        consumeAfter()
+        expr = parsePostExpression(state, parseCall(state, primary), precedence)
+    elseif after.Type == "[" then
+        consumeAfter()
+
+        local index = parseExpression(state) or invalidExpr(state, `Reached end-of-file trying to parse index expression.`)
+        local closeBrackets = nextToken(state)
+
+        if closeBrackets.Type ~= "]" then
+            return invalidExpr(state, `Expected closing square brackets, got end-of-file.`)
+        end
+
+        local maybeEqualsTk, consumeEquals = peekNextToken(state)
+
+        if maybeEqualsTk.Type == "=" then
+            consumeEquals()
+
+            local value = parseExpression(state) or invalidExpr(state, `Reached end-of-file trying to parse index assignment.`)
+            expr = ex({
+                Type = "WriteIndex",
+                List = expr,
+                Index = index,
+                Value = value,
+            }, { span = { start = expr.span.start, stop = value.span.stop } })
+        else
+            expr = ex({
+                Type = "ReadIndex",
+                List = expr,
+                Index = index,
+            }, { span = { start = expr.span.start, stop = closeBrackets.span.stop } })
+        end
+    end
+
+    return maybeCombineWithBinaryOperation(state, expr, precedence)
 end
 
 local function parseFunction(state: ParseState, token: Token): Expression
@@ -952,6 +1020,7 @@ end
 
 function parseExpression(state: ParseState, precedence: number?): Expression?
     local token = nextToken(state)
+    local primary
 
     if token.Type == "Keyword" then
         if token.Keyword == "let" then
@@ -979,14 +1048,14 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
                 value = parseExpression(state) or invalidExpr(state, `Got end-of-file trying to parse declaration.`)
             end
 
-            return ex({
+            primary = ex({
                 Type = "Declaration",
                 Declaration = {
                     Name = name,
                     Value = value,
                     Annotation = annotation,
                 },
-            }, token)
+            }, { span = { start = token.span.start, stop = if value then value.span.stop else nameTk.span.stop } })
         elseif token.Keyword == "type" then
             local name = nextToken(state)
 
@@ -1016,17 +1085,17 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
                 Value = parseTypeAnnotation(state),
             }, token)
         elseif token.Keyword == "nil" then
-            return ex({
+            primary = ex({
                 Type = "Constant",
                 Constant = { Type = "nil" },
             }, token)
         elseif token.Keyword == "true" or token.Keyword == "false" then
-            return ex({
+            primary = ex({
                 Type = "Constant",
                 Constant = { Type = "boolean", Value = token.Keyword == "true" }
             }, token)
         elseif token.Keyword == "function" then
-            return parseFunction(state, token)
+            primary = parseFunction(state, token)
         elseif token.Keyword == "return" then
             if state.FunctionDepth == 0 then
                 return invalidExpr(state, "Cannot 'return' outside of functions.")
@@ -1038,7 +1107,7 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
                 return ex({
                     Type = "Return",
                     Return = expr,
-                }, token)
+                }, { span = { start = token.span.start, stop = if expr then expr.span.stop else token.span.stop } })
             end
         elseif token.Keyword == "end" then
             state.Report(`Unexpected 'end'.`, token)
@@ -1059,15 +1128,15 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
             local elseBody = nil
 
             if endTk.Type == "Keyword" and endTk.Keyword == "else" then
-                elseBody = parseBody(state)
+                elseBody, endTk = parseBody(state)
             end
 
-            return ex({
+            primary = ex({
                 Type = "IfCondition",
                 Condition = condition,
                 IfBody = ifBody,
                 ElseBody = elseBody,
-            }, token)
+            }, { span = { start = token.span.start, stop = endTk.span.stop } })
         elseif token.Keyword == "then" or token.Keyword == "else" then
             return invalidExpr(state, `Unexpected '{ token.Keyword }' keyword.`)
         else
@@ -1075,87 +1144,22 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
             error(`Unreachable.`)
         end
     elseif token.Type == "Identifier" then
-        local left: Expression
-        local maybeParenthesesTk, consumeParentheses = peekNextToken(state)
+        primary = ex({
+            Type = "Reference",
+            Reference = token.Identifier,
+        }, token)
 
-        if maybeParenthesesTk.Type == "(" then
-            consumeParentheses()
-
-            local argC = nextCharacter(state.Program, state.Position.offset)
-            local args = {}
-
-            while argC ~= ")" do
-                local arg = parseExpression(state)
-                if not arg then
-                    return invalidExpr(state, `Got end-of-file trying to parse function argument.`)
-                end
-
-                table.insert(args, arg)
-                argC = nextCharacter(state.Program, state.Position.offset)
-            end
-
-            state.Position.offset += 1 -- skip parens
-
-            left = ex({
-                Type = "Call",
-                Call = {
-                    Identifier = token.Identifier,
-                    Arguments = args,
-                },
-            }, token)
-        else
-            left = ex({
-                Type = "Reference",
-                Reference = token.Identifier,
-            }, token)
-        end
-
-        local maybeSquareBracketTk, consumeSquareBracket = peekNextToken(state)
-
-        if maybeSquareBracketTk.Type == "[" then
-            consumeSquareBracket()
-
-            local index = parseExpression(state) or invalidExpr(state, `Reached end-of-file trying to parse index expression.`)
-            local closeBrackets = nextToken(state)
-
-            if closeBrackets.Type ~= "]" then
-                return invalidExpr(state, `Expected closing square brackets, got end-of-file.`)
-            end
-
-            local maybeEqualsTk, consumeEquals = peekNextToken(state)
-
-            if maybeEqualsTk.Type == "=" then
-                consumeEquals()
-
-                local value = parseExpression(state) or invalidExpr(state, `Reached end-of-file trying to parse index assignment.`)
-                return ex({
-                    Type = "WriteIndex",
-                    List = left,
-                    Index = index,
-                    Value = value,
-                }, token)
-            else
-                left = ex({
-                    Type = "ReadIndex",
-                    List = left,
-                    Index = index,
-                }, token)
-            end
-        end
-
-        return maybeCombineWithBinaryOperation(state, left, precedence)
     elseif token.Type == "Literal" then
-        -- TODO luau does not report error when `position` is not attached even though the annotation is explicit
-        local constant: Expression = ex({
+        primary = ex({
             Type = "Constant",
             Constant = token.Literal,
         }, token)
 
-        return maybeCombineWithBinaryOperation(state, constant, precedence)
     elseif token.Type == "," then
         -- TODO check
         state.Position.offset += 1
         return parseExpression(state)
+
     elseif operators[token.Type] then
         if token.Type == "-" or token.Type == "#" then
             local inner: Expression
@@ -1180,13 +1184,11 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
                 inner = parseExpression(state, math.huge) or invalidExpr(state, `Got end-of-file parsing '{ tokenToString(token) }' expression.`)
             end
 
-            local negation = ex({
+            primary = ex({
                 Type = "UnaryOperation",
                 Operator = token.Type,
                 Operand = inner,
             }, token)
-
-            return maybeCombineWithBinaryOperation(state, negation)
         else
             state.Report(`Unexpected '{ token.Type }' operator.`, token)
 
@@ -1214,7 +1216,7 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
 
         consumeClosingParentheses()
 
-        return ex({
+        primary = ex({
             Type = "List",
             List = items,
         }, { span = { start = token.span.start, stop = table.clone(state.Position) } })
@@ -1232,12 +1234,12 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
                 state.Report(`Expected closing square brackets for variadic argument selector, got '{ tokenToString(closingTk) }' instead.`, closingTk)
             end
 
-            return maybeCombineWithBinaryOperation(state, ex({
+            primary = maybeCombineWithBinaryOperation(state, ex({
                 Type = "VariadicSelection",
                 Selection = selector,
             }, token), precedence)
         else
-            return ex({
+            primary = ex({
                 Type = "VariadicArguments",
             }, token)
         end
@@ -1245,11 +1247,11 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
         local inner = parseExpression(state)
         local closeParentheses = nextToken(state)
 
-        if closeParentheses.Type ~= ")" then
+        if (not inner or inner.Type ~= "InvalidSyntax") and closeParentheses.Type ~= ")" then
             state.Report(`Expected closing parentheses, got '{ tokenToString(closeParentheses) }'`, closeParentheses)
         end
 
-        return inner
+        primary = inner
 
     elseif token.Type == "EndOfFile" then
         return nil
@@ -1260,6 +1262,12 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
             Type = "InvalidSyntax",
             Token = token.Type,
         }, token)
+    end
+
+    if primary then
+        return parsePostExpression(state, primary, precedence)
+    else
+        return nil
     end
 end
 
@@ -1434,8 +1442,8 @@ local function evaluate(expr: Expression): Value?
 
         return v
     elseif expr.Type == "Call" then
-        local id = expr.Call.Identifier
-        local fn = env[id]
+        local subj = expr.Call.Subject
+        local fn = evaluate(subj)
 
         if fn then
             if fn.Type ~= "function" then
@@ -1501,7 +1509,7 @@ local function evaluate(expr: Expression): Value?
                 return returned
             end
         else
-            fail(`Unknown function '{ expr.Call.Identifier }'.`)
+            fail(`Cannot call void.`)
             error(`Unreachable.`)
         end
     elseif expr.Type == "Constant" then
@@ -1758,6 +1766,63 @@ function caw.run(exprs: { read Expression }): Value?
 
         print(`Protected error: { msg }`)
         return nil
+    end
+end
+
+function caw.renderCodeSnippet(program: string, err: Diagnostic, write: (string) -> ()?)
+    write = write or print
+
+    local sourceLines = string.split(program, "\n")
+
+    if err.span.start.line - 1 > 0 then
+        write(sourceLines[err.span.start.line - 1])
+    end
+
+    local lines = {}
+
+    for i = err.span.start.line, err.span.stop.line do
+        table.insert(lines, sourceLines[i])
+    end
+
+    for i, line in lines do
+        write(line)
+
+        local length
+        local push
+
+        if i == 1 then
+            length = if #lines == 1 then err.span.stop.column - err.span.start.column else #line - err.span.start.column + 2
+            push = err.span.start.column - 1
+        elseif i == #lines then
+            length = #line - err.span.stop.column
+            push = 0
+        else
+            local empty = string.find(line, "%S") or 1
+            length = #line - empty + 1
+            push = empty - 1
+        end
+
+        if length > 0 then
+            write(`{ string.rep(" ", push) }{ string.rep("-", length) }`)
+        end
+    end
+
+    if err.span.stop.line + 1 <= #sourceLines then
+        write(sourceLines[err.span.stop.line + 1])
+    end
+
+    write("")
+end
+
+function caw.logErrors(program: string, errors: { read Diagnostic? }, write: (string) -> ()?)
+    write = write or print
+
+    for _, err in errors do
+        write(`{ err.span.start.line }:{ err.span.start.column }: { err.message }`)
+
+        if err.span.start.offset ~= 1 or err.span.stop.offset ~= 1 then
+            caw.renderCodeSnippet(program, err, write)
+        end
     end
 end
 

@@ -2912,13 +2912,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         return neverType
 
     elseif expr.Type == "Call" then
-        local fn = typeAssociations[expr.Call.Identifier] or localTypeAssociations[expr.Call.Identifier]
-
-        if not fn then
-            return errorReport(`Unknown function '{ expr.Call.Identifier }'.`, expr.span)
-        end
-
-        local fnTy = fn.Type
+        local fnTy = infer(state, expr.Call.Subject)
         local arguments = table.create<<Type>>(#expr.Call.Arguments)
         local variadic = neverType
 
@@ -2960,7 +2954,11 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         local normFn = if fnTy.Kind == "Free" then normalize(fnTy.UpperBound) else normalize(fnTy)
 
         if not normFn.functions or not isSubtypeOf(normFn, normalize(topFunctionType)).holds then
-            return errorReport(`'{ normalizationToString(normFn) }' is not callable.`, expr.span)
+            if normFn.errors then
+                return errorType
+            else
+                return errorReport(`'{ normalizationToString(normFn) }' is not callable.`, expr.span)
+            end
         end
 
         assert(normFn.functions)
@@ -2969,7 +2967,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             return errorReport(`The top 'function' type is not safe to call.`, expr.span)
         end
 
-        local failed = {}
+        local failed: { string? } = {}
 
         for _, component in normFn.functions.components do
             if (#component.parameters > #arguments) or (#arguments > #component.parameters and isNever(component.variadic)) then
@@ -2986,7 +2984,10 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
                 if result.holds then
                     table.insert(boundsChanges, result.requiredBoundsChanges)
                 else
-                    table.insert(failed, `'{ normalizedFunctionComponentToString(component) }' expects argument { i } to be '{ normalizationToString(param) }': { result.failedPath }`)
+                    if not result.errorSurpressed then
+                        table.insert(failed, `'{ normalizedFunctionComponentToString(component) }' expects argument { i } to be '{ normalizationToString(param) }': { result.failedPath }`)
+                    end
+
                     allOk = false
                 end
             end
@@ -3021,7 +3022,10 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         end
 
         if #normFn.functions.components == 1 then
-            errorReport(failed[1], expr.span)
+            local failure = failed[1]
+            if failure then
+                errorReport(failure, expr.span)
+            end
 
             local returnsNorm = normFn.functions.components[1].returns
             local returns = normalizationToType(returnsNorm)
@@ -3465,6 +3469,8 @@ local function dumpResults(state: InferenceState)
 
         print(`type { k }{ gensString } = { typeToString(simplify(reduceTypeFunctions(a)), { Alias = k }) }`)
     end
+
+    print("")
 end
 
 export type SolverResult = {

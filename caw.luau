@@ -76,6 +76,7 @@ local symbols = {
     ["<"] = true,
     ["<="] = true,
     ["="] = true,
+    ['"'] = true,
 }
 
 local operators = {
@@ -408,10 +409,6 @@ local function nextToken(state: ParseState): Token
             state.Position.column = 1
             state.Position.line += 1
             return nextToken(state)
-        end
-
-        if token == '"' then
-            break
         end
 
         if symbols[token :: any] and not symbols[token .. next :: any] then -- TODO luau cast.

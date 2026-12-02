@@ -2369,13 +2369,11 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
         end
 
     elseif ty.Kind == "List" then
-        local prevPolarity = state.polarity
-
-        -- Lists are invariant. Force it to be generic.
-        state.polarity = "Negative"
         gatherFreeTypeSubstitutions_(state, ty.Items, "list items of " .. name)
 
+        local prevPolarity = state.polarity
         state.polarity = "Positive"
+
         gatherFreeTypeSubstitutions_(state, ty.Items, "list items of " .. name)
 
         state.polarity = prevPolarity
@@ -2396,7 +2394,7 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
 
     elseif ty.Kind == "Union" or ty.Kind == "Intersection" then
         for i, c in (ty :: UnionType | IntersectionType).Components do -- TODO luau cast.
-            gatherFreeTypeSubstitutions_(state, c, `a component of the { string.lower(ty.Kind) } of { name }`)
+            gatherFreeTypeSubstitutions_(state, c, name)
         end
     elseif ty.Kind == "Negation" then
         gatherFreeTypeSubstitutions_(state, ty.Negated, `negation of { name }`)
@@ -2448,7 +2446,7 @@ type InferenceState = {
     explicitlyReturns: boolean,
 }
 
-local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBounds: boolean?): (Type, { Type }, { [Type]: Type }, { [Type]: { upper: Type, lower: Type }? }?)
+local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBounds: boolean?, expr: caw.Expression?): (Type, { Type }, { [Type]: Type }, { [Type]: { upper: Type, lower: Type }? }?)
     local initialFn = fn
     log(`Trying to instantiate '{ typeToString(initialFn) }' with '{ typeToString(callsite) }'`)
 
@@ -2506,9 +2504,10 @@ local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBoun
             polarity = "Negative",
             alwaysConcretize = true,
             bounds = bounds,
+            expression = expr,
         },
         fn,
-        "function call"
+        "function"
     )
 
     if logInference then
@@ -2934,7 +2933,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         log(`{ expr.span.start.line }:{ expr.span.start.column }: Instantiating '{ typeToString(fnTy) }' with '{ typeToString(callsiteTy) }'`)
 
         local erroneous, ftyToGeneric
-        fnTy, erroneous, ftyToGeneric = instantiateGenericsAtCallsite(fnTy, callsiteTy)
+        fnTy, erroneous, ftyToGeneric = instantiateGenericsAtCallsite(fnTy, callsiteTy, true, expr)
 
         if #erroneous > 0 then
             for _, free in erroneous do
@@ -2967,11 +2966,14 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             return errorReport(`The top 'function' type is not safe to call.`, expr.span)
         end
 
-        local failed: { string? } = {}
+        local failed: { caw.Diagnostic } = {}
 
         for _, component in normFn.functions.components do
             if (#component.parameters > #arguments) or (#arguments > #component.parameters and isNever(component.variadic)) then
-                table.insert(failed, `'{ normalizedFunctionComponentToString(component) }' expects { #component.parameters } argument(s).`)
+                table.insert(failed, {
+                    message = `'{ normalizedFunctionComponentToString(component) }' expects { #component.parameters } argument(s).`,
+                    span = expr.span,
+                })
                 continue
             end
 
@@ -2985,7 +2987,10 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
                     table.insert(boundsChanges, result.requiredBoundsChanges)
                 else
                     if not result.errorSurpressed then
-                        table.insert(failed, `'{ normalizedFunctionComponentToString(component) }' expects argument { i } to be '{ normalizationToString(param) }': { result.failedPath }`)
+                        table.insert(failed, {
+                            message = `'{ normalizedFunctionComponentToString(component) }' expects argument { i } to be '{ normalizationToString(param) }': { result.failedPath }`,
+                            span = expr.Call.Arguments[i].span,
+                        })
                     end
 
                     allOk = false
@@ -3001,7 +3006,10 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
                     local signature = normalizedFunctionComponentToString(component)
                     local wanted = normalizationToString(component.variadic)
                     local got = typeToString(arguments[i])
-                    table.insert(failed, `'{ signature }' expects argument { i } to be '{ wanted }', but got '{ got }'.`)
+                    table.insert(failed, {
+                        message = `'{ signature }' expects argument { i } to be '{ wanted }', but got '{ got }'.`,
+                        span = expr.Call.Arguments[i].span,
+                    })
                     allOk = false
                 end
             end
@@ -3024,7 +3032,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         if #normFn.functions.components == 1 then
             local failure = failed[1]
             if failure then
-                errorReport(failure, expr.span)
+                errorReport(failure.message, failure.span)
             end
 
             local returnsNorm = normFn.functions.components[1].returns
@@ -3039,7 +3047,17 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
 
         local function overloadResolutionFailed(normError)
             if #failed > 0 then
-                return errorReport(`Failed to resolve overload.\n* { table.concat(failed, "\n* ") }`, expr.span)
+                local str = "Failed to resolve overload:"
+
+                for _, f in failed do
+                    str ..= `\n* { f.message }\n`
+
+                    caw.renderCodeSnippet(state.source, f, function(s)
+                        str ..= s .. "\n"
+                    end)
+                end
+
+                return errorReport(str, expr.span)
             else
                 return errorReport(normError, expr.span)
             end

@@ -3131,26 +3131,14 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         return result
 
     elseif expr.Type == "VariadicArguments" then
-        if state.variadic.Kind ~= "never" then
-            return state.variadic
-        else
-            return errorReport(`Function does not have a variadic.`, expr.span)
-        end
+        return state.variadic
     elseif expr.Type == "VariadicSelection" then
-        if state.variadic.Kind ~= "never" then
-            local selector = infer(state, expr.Selection)
-            constrainSubtype(state, expr.Selection.span, selector, numberType)
+        local selector = infer(state, expr.Selection)
+        constrainSubtype(state, expr.Selection.span, selector, numberType)
 
-            return state.variadic
-        else
-            return errorReport(`Function does not have a variadic.`, expr.span)
-        end
+        return state.variadic
 
     elseif expr.Type == "VariadicLength" then
-        if state.variadic.Kind == "never" then
-            errorReport(`Function does not have a variadic.`, expr.span)
-        end
-
         return numberType
 
     elseif expr.Type == "TypeAliasDeclaration" then

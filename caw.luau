@@ -531,6 +531,7 @@ type ParseState = {
     Program: string,
     Position: Position,
     FunctionDepth: number,
+    FunctionHasVariadic: boolean,
     Report: (string, { read span: Span }) -> (),
 }
 
@@ -996,11 +997,15 @@ local function parseFunction(state: ParseState, token: Token): Expression
         returnTypeAnnotation = parseTypeAnnotation(state)
     end
 
+    local hadVariadic = state.FunctionHasVariadic
+
+    state.FunctionHasVariadic = variadic.Present
     state.FunctionDepth += 1
 
     local body, endTk = parseBody(state)
 
     state.FunctionDepth -= 1
+    state.FunctionHasVariadic = hadVariadic
 
     return ex({
         Type = "Function",
@@ -1173,6 +1178,10 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
                 if token.Type == "#" then
                     consumeNext()
 
+                    if not state.FunctionHasVariadic then
+                        state.Report(`Enclosing function does not take variadic arguments.`, { span = { start = token.span.start, stop = nextTk.span.stop }})
+                    end
+
                     return ex({
                         Type = "VariadicLength",
                     }, token)
@@ -1219,6 +1228,10 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
         }, { span = { start = token.span.start, stop = table.clone(state.Position) } })
 
     elseif token.Type == "..." then
+        if not state.FunctionHasVariadic then
+            state.Report(`Enclosing function does not take variadic arguments`, token)
+        end
+
         local selectorTk, consumeSelector = peekNextToken(state)
 
         if selectorTk.Type == "[" then

@@ -293,13 +293,13 @@ test("infer() VariadicArguments", function()
     ]])), "f").toBe("<U>(...U) -> U")
 end)
 
-test("error infer() VariadicArguments", function()
+test("error parse VariadicArguments not variadic", function()
     expectType(requireError(check([[
         function f()
             let x = ...
             return x
         end
-    ]])), "f").toBe("() -> *error*")
+    ]])), "f").toBe("() -> never")
 end)
 
 test("infer() VariadicSelection", function()
@@ -310,12 +310,12 @@ test("infer() VariadicSelection", function()
     ]])), "f").toBe("<U>(number, ...U) -> U")
 end)
 
-test("error infer() VariadicSelection not variadic", function()
+test("error parse VariadicSelection not variadic", function()
     expectType(requireError(check([[
         function f()
-            return ...[print(1)]
+            return ...[1]
         end
-    ]])), "f").toBe("() -> *error*")
+    ]])), "f").toBe("() -> never")
 end)
 
 test("infer() VariadicLength", function()

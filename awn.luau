@@ -1066,12 +1066,17 @@ local function normalizedString(singleton: string?)
     return normalize(if singleton == nil then stringType else singletonType(singleton))
 end
 
-local function checkBoundsConsistency(changes: { read RequiredBoundsChange }): { Type }
-    local erroneousSet = {}
-    local stored: { [Type]: { upper: Type, lower: Type }? } = {}
+type SpeculativeBounds = { [Type]: { upper: Type, lower: Type }? }
+
+local function checkBoundsConsistency_(changes: { read RequiredBoundsChange }, stored: SpeculativeBounds, inside: { [Type]: true? }): { Type }
+    local erroneousSet: { [Type]: true? } = {}
 
     for _, change in changes do
         assert(change.Target.Kind == "Free")
+
+        if inside[change.Target] then
+            continue
+        end
 
         local currently = stored[change.Target] or {
             upper = change.Target.UpperBound,
@@ -1091,7 +1096,15 @@ local function checkBoundsConsistency(changes: { read RequiredBoundsChange }): {
 
         local consistencyResult = awn.isSubtypeOf(normalize(currently.lower), normalize(currently.upper))
 
-        if not consistencyResult.holds then
+        if consistencyResult.holds then
+            inside[change.Target] = true
+            local innerErroneous = checkBoundsConsistency_(consistencyResult.requiredBoundsChanges, stored, inside)
+            inside[change.Target] = nil
+
+            for _, ty in innerErroneous do
+                erroneousSet[ty] = true
+            end
+        else
             -- NOTE: Stringification won't have the actual bounds.
             log(`!!! Free type bounds mismatch for '{ awn.typeToString(change.Target) }': { consistencyResult.failedPath } !!!`)
             erroneousSet[change.Target] = true
@@ -1108,12 +1121,20 @@ local function checkBoundsConsistency(changes: { read RequiredBoundsChange }): {
     return erroneous
 end
 
-local function applyBoundsChanges(changes: { read RequiredBoundsChange }): { Type }
-    local erroneousSet = {}
+local function checkBoundsConsistency(changes)
+    return checkBoundsConsistency_(changes, {}, {})
+end
+
+local function applyBoundsChanges_(changes: { read RequiredBoundsChange }, inside: { [Type]: true? }): { Type }
+    local erroneousSet: { [Type]: true? } = {}
 
     for _, change in changes do
         local target = change.Target
         assert(target.Kind == "Free")
+
+        if inside[target] then
+            continue
+        end
 
         if change.Kind == "Upper" then
             target.UpperBound = makeIntersection(target.UpperBound, change.Upper)
@@ -1123,10 +1144,17 @@ local function applyBoundsChanges(changes: { read RequiredBoundsChange }): { Typ
             unreachable(change.Kind)
         end
 
-        assert(target.Kind == "Free")
         local consistencyResult = awn.isSubtypeOf(normalize(target.LowerBound), normalize(target.UpperBound))
 
-        if not consistencyResult.holds then
+        if consistencyResult.holds then
+            inside[target] = true
+            local innerErroneous = applyBoundsChanges_(consistencyResult.requiredBoundsChanges, inside)
+            inside[target] = nil
+
+            for _, ty in innerErroneous do
+                erroneousSet[ty] = true
+            end
+        else
             log(`Free type bounds mismatch for '{ awn.typeToString(target) }': { consistencyResult.failedPath }`)
             erroneousSet[target] = true
         end
@@ -1138,6 +1166,10 @@ local function applyBoundsChanges(changes: { read RequiredBoundsChange }): { Typ
     end
 
     return erroneous
+end
+
+local function applyBoundsChanges(changes)
+    return applyBoundsChanges_(changes, {})
 end
 
 local function intersectApplicableReturns(components: { read NormalizedFunctionComponentType? }, argument: NormalizedType): NormalizedType?
@@ -1305,14 +1337,21 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
                         local gen = instantiation.freeTypeToGeneric[free]
                         local bound = instantiation.bounds[free]
                         assert(bound)
-                        assert(gen)
                         assert(free.Kind == "Free")
 
-                        table.insert(
-                            failed,
-                            `'{ awn.typeToString(gen) }' would have to be a subtype of '{ awn.typeToString(bound.upper) }'`
-                                .. ` while being called with '{ awn.typeToString(bound.lower) }'.`
-                        )
+                        if gen then
+                            table.insert(
+                                failed,
+                                `'{ awn.typeToString(gen) }' would have to be a subtype of '{ awn.typeToString(bound.upper) }'`
+                                    .. ` while being called with '{ awn.typeToString(bound.lower) }'.`
+                            )
+                        else
+                            table.insert(
+                                failed,
+                                `Provided '{ awn.typeToString(bound.lower) }' where '{ awn.typeToString(bound.upper) }'`
+                                    .. ` was expected.`
+                            )
+                        end
                         instantiationFailed = true
                     end
 
@@ -1606,7 +1645,6 @@ local function isExactly(a: NormalizedType, b: NormalizedType): SubtypingResult
 
     return {
         holds = true,
-        errorSurpressed = r1.errorSurpressed or r2.errorSurpressed,
         requiredBoundsChanges = boundsChanges,
     }
 end
@@ -2128,7 +2166,10 @@ local function constrainSubtype(state: InferenceState, span: caw.Span, sub: Type
 
     for _, free in erroneous do
         assert(free.Kind == "Free")
-        errorReport(`Internal error: { typeToString(free) } has incompatible bounds: { typeToString(awn.simplify(free.LowerBound)) } </: { typeToString(awn.simplify(free.UpperBound)) }`, span)
+
+        -- TODO
+        -- `check` does not catch incompatible bounds errors. See the "error infer() ReadIndex bounds" test.
+        errorReport(`Type error: Expected this to be '{ typeToString(awn.simplify(free.UpperBound)) }', but got '{ typeToString(awn.simplify(free.LowerBound)) }'.`, span)
     end
 
     awn.check(sub, assert(super), span) -- TODO luau assert.
@@ -2343,7 +2384,10 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
 
                 replacement = upper
             else
-                if opts.alwaysConcretize and isNever(normalize(lower)) then
+                local normLower = normalize(lower)
+
+                if opts.alwaysConcretize and isNever(normLower) and not normLower.errors then
+                    --[[
                     local nameCorrected = string.upper(string.sub(name, 1, 1)) .. string.sub(name, 2, #name)
                     errorReport(
                         `{ nameCorrected } does not depend on any arguments and cannot be inferred from the call site.`,
@@ -2351,6 +2395,10 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
                     )
 
                     replacement = errorType
+                    ]]--
+
+                    -- TODO SPECIAL CASE.
+                    replacement = unknownType
                 else
                     replacement = lower
                 end
@@ -2443,6 +2491,18 @@ local function gatherFreeTypeSubstitutions(opts: GatherFreeTypeSubstitutionsOpti
     return state
 end
 
+type GlobalScope = {
+    read kind: "Global",
+    read parent: nil,
+    read bindings: { read [string]: Type? },
+}
+
+type BlockScope = {
+    read kind: "Block",
+    read parent: Scope,
+    read bindings: { [string]: Type? },
+}
+
 type FunctionScope = {
     read kind: "Function",
     -- Root function has no parent.
@@ -2454,13 +2514,7 @@ type FunctionScope = {
     hasExplicitReturn: boolean,
 }
 
-type BlockScope = {
-    read kind: "Block",
-    read parent: Scope,
-    read bindings: { [string]: Type? },
-}
-
-type Scope = FunctionScope | BlockScope
+type Scope = GlobalScope | BlockScope | FunctionScope
 
 type InferenceState = {
     source: string,
@@ -2500,10 +2554,10 @@ local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBoun
     end
 
     local erroneous, boundsChanges = subtypingRelation(fn, callsite, applyBounds)
-    local bounds: { [Type]: { upper: Type, lower: Type }? }? = nil
+    local bounds: SpeculativeBounds? = nil
 
     if applyBounds == false then
-        local nowBounds: { [Type]: { upper: Type, lower: Type }? } = {}
+        local nowBounds: SpeculativeBounds = {}
 
         for _, change in boundsChanges do
             assert(change.Target.Kind == "Free")
@@ -2738,7 +2792,9 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         local listTy = infer(state, expr.List, listType(itemsTy))
         local indexTy = infer(state, expr.Index, numberType)
 
-        constrainSubtype(state, expr.List.span, listTy, listType(itemsTy))
+        -- This can end up as `{ 'a } <: { T }`. The subtype constraint, in that case, can fail on `'a` and not `{ 'a }`
+        -- (if there are incompatible bounds), so we use the whole expression's span instead of the list's span for error reporting.
+        constrainSubtype(state, expr.span, listTy, listType(itemsTy))
         constrainSubtype(state, expr.Index.span, indexTy, numberType)
 
         return itemsTy
@@ -2749,7 +2805,9 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         local listTy = infer(state, expr.List, listType(itemsTy))
         local indexTy = infer(state, expr.Index, numberType)
 
-        constrainSubtype(state, expr.List.span, listTy, listType(itemsTy))
+        -- This can end up as `{ 'a } <: { T }`. The subtype constraint, in that case, can fail on `'a` and not `{ 'a }`
+        -- (if there are incompatible bounds), so we use the whole expression's span instead of the list's span for error reporting.
+        constrainSubtype(state, expr.span, listTy, listType(itemsTy))
         constrainSubtype(state, expr.Index.span, indexTy, numberType)
 
         local valueTy = infer(state, expr.Value, itemsTy)
@@ -2794,12 +2852,12 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             local ref = scope.bindings[variable.Reference]
             assert(ref)
 
-            if not scope.parent then
+            if scope.kind == "Global" then
                 errorReport(`Cannot re-assign builtins.`, variable.span)
                 return ref
             end
 
-            scope.bindings[variable.Reference] = constrainSubtype(state, variable.span, infer(state, value), ref)
+            constrainSubtype(state, variable.span, infer(state, value), ref)
             return ref
 
         elseif expr.Operator == "+" or expr.Operator == "-" or expr.Operator == "*"
@@ -3584,14 +3642,9 @@ function awn.run(source: string, expressions: { read caw.Expression }, options: 
         currentScope = {
             kind = "Function",
 
-            -- Globals.
             parent = {
-                kind = "Function",
+                kind = "Global",
                 bindings = typeAssociations,
-                variadic = neverType,
-                returns = neverType,
-                hasExplicitReturn = false,
-                freeTypes = {},
             },
 
             bindings = {},
@@ -3604,6 +3657,30 @@ function awn.run(source: string, expressions: { read caw.Expression }, options: 
 
     for _, expr in expressions do
         infer(state, expr)
+    end
+
+    local concretization: GatherFreeTypeSubstitutionsState = {
+        substitutions = {},
+        generics = {},
+        interiorFreeTypes = {},
+
+        options = {
+            polarity = "Positive",
+            freeTypes = {},
+            alwaysConcretize = true,
+        },
+
+        polarity = "Positive",
+        polarities = {},
+        inside = {},
+    }
+
+    for s, ty in state.currentScope.bindings do
+        gatherFreeTypeSubstitutions_(concretization, ty, `top-level binding '{ s }'`)
+    end
+
+    for s, ty in state.currentScope.bindings do
+        state.currentScope.bindings[s] = substituteAllIn(ty, concretization.substitutions)
     end
 
     if options.DumpResults then

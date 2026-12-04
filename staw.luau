@@ -127,21 +127,30 @@ test("error infer() Reference", function()
 end)
 
 test("infer() List empty", function()
-    requireNoErrors(check("let x = {}"))
+    expectType(requireNoErrors(check("let x = {}")), "x")
+        .toBe("{ unknown }")
 end)
 
 test("infer() List with items", function()
-    -- TODO PROVISIONAL
     expectType(requireNoErrors(check("let x = { 1, true }")), "x")
-        .toBe("{ (true | number <: 'a) }")
+        .toBe("{ true | number }")
 end)
 
 test("infer() ReadIndex", function()
-    requireNoErrors(check("let x = {} let y = x[1]"))
+    expectType(requireNoErrors(check("let x = {} let y = x[1]")), "y")
+        .toBe("unknown")
+end)
+
+test("error infer() ReadIndex bounds", function()
+    requireError(
+        check("let x = { true } let y: number = x[1]"),
+        "Type error: Expected this to be 'number', but got 'true | number'."
+    )
 end)
 
 test("infer() WriteIndex", function()
-    requireNoErrors(check("let x = {} x[1] = true"))
+    expectType(requireNoErrors(check("let x = {} x[1] = true")), "x")
+        .toBe("{ true }")
 end)
 
 test("infer() UnaryOperation '-'", function()
@@ -759,7 +768,7 @@ test("higher order function", function()
         function f(x, g)
             return g(x)
         end
-    ]])), "f").toBe("<T, U>(T, (T) -> U) -> U")
+    ]])), "f").toBe("<V, W>(V, (V) -> W) -> W")
 end)
 
 local function runTests(prefix: string?)

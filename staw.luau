@@ -27,7 +27,7 @@ type CheckResult = {
     read source: string,
     read errors: { read caw.Diagnostic? },
     read localTypeEnv: { read [string]: awn.Type? },
-    read localTypeAssociations: { read [string]: { read Expression: caw.Expression, read Type: awn.Type }? },
+    read localTypeAssociations: { read [string]: awn.Type? },
 }
 
 local function check(source): CheckResult
@@ -94,7 +94,7 @@ local function expectType(result: CheckResult, name: string)
         error(`FAILTEST: '{ name }' was not defined.`)
     end
 
-    return expect(awn.typeToString(var.Type))
+    return expect(awn.typeToString(var))
 end
 
 local function expectError(result: CheckResult, index: number)
@@ -161,7 +161,7 @@ test("error infer() BinaryOperation '=' undefined", function()
 end)
 
 test("error infer() BinaryOperation '=' builtins", function()
-    requireError(check("print = 2"), "Cannot assign to builtins.")
+    requireError(check("print = 2"), "Cannot re-assign builtins.")
 end)
 
 test("infer() BinaryOperation '=' function parameter non-free", function()
@@ -752,6 +752,14 @@ test("free type with lower bound generalizes to union", function()
             return x
         end
     ]])), "f").toBe("<V>(number | V, unknown) -> number | V")
+end)
+
+test("higher order function", function()
+    expectType(requireNoErrors(check([[
+        function f(x, g)
+            return g(x)
+        end
+    ]])), "f").toBe("<T, U>(T, (T) -> U) -> U")
 end)
 
 local function runTests(prefix: string?)

@@ -1291,6 +1291,7 @@ function caw.parse(program: string): ParseResult
             offset = 1,
         },
         FunctionDepth = 0,
+        FunctionHasVariadic = false,
         Report = function(message, on)
             table.insert(errors, {
                 message = message,
@@ -1430,7 +1431,10 @@ type CallFrame = {
     read VariadicArguments: { read Value },
 }
 
+type Scope = { [string]: Value? }
+
 local callFrames: { CallFrame } = {}
+local scopes: { Scope } = { env }
 local runUnprotected
 
 local function evaluate(expr: Expression): Value?
@@ -1443,14 +1447,11 @@ local function evaluate(expr: Expression): Value?
     if expr.Type == "Declaration" then
         local name = expr.Declaration.Name
 
-        if env[name] then
-            fail(`A binding with the name '{ name }' already exists.`)
-        end
-
         local v = if expr.Declaration.Value then evaluate(expr.Declaration.Value) else nilValue()
-        env[name] = v or nilValue()
+        scopes[#scopes][name] = v or nilValue()
 
         return v
+
     elseif expr.Type == "Call" then
         local subj = expr.Call.Subject
         local fn = evaluate(subj)
@@ -1488,8 +1489,10 @@ local function evaluate(expr: Expression): Value?
                 table.remove(callFrames)
                 return returned
             else
+                local scope: Scope = {}
+
                 for i, p in fn.Value.Parameters do
-                    env[p] = arguments[i]
+                    scope[p] = arguments[i]
                 end
 
                 local variadicArgs = {}
@@ -1500,11 +1503,13 @@ local function evaluate(expr: Expression): Value?
                     end
                 end
 
+                table.insert(scopes, scope)
                 table.insert(callFrames, { VariadicArguments = variadicArgs })
 
                 local success, data = pcall(runUnprotected, fn.Value.Body)
 
                 table.remove(callFrames)
+                table.remove(scopes)
 
                 local returned: Value?
 
@@ -1525,14 +1530,16 @@ local function evaluate(expr: Expression): Value?
     elseif expr.Type == "Constant" then
         return expr.Constant
     elseif expr.Type == "Reference" then
-        local v = env[expr.Reference]
 
-        if v then
-            return v
-        else
-            fail(`Unknown reference '{ expr.Reference }'.`)
-            error(`Unreachable.`)
+        for i = #scopes, 1, -1 do
+            local v = scopes[i][expr.Reference]
+            if v then
+                return v
+            end
         end
+
+        fail(`Unknown reference '{ expr.Reference }'.`)
+        error(`Unreachable.`)
 
     elseif expr.Type == "BinaryOperation" then
         local leftEval = evaluate(expr.Left) or nilValue()
@@ -1591,8 +1598,19 @@ local function evaluate(expr: Expression): Value?
         elseif expr.Operator == "=" then
             assert(expr.Left.Type == "Reference", "This should've been caught by the parser.")
 
-            env[expr.Left.Reference] = rightEval
-            return rightEval
+            for i = #scopes, 1, -1 do
+                local v = scopes[i][expr.Left.Reference]
+                if v then
+                    if i > 1 then
+                        scopes[i][expr.Left.Reference] = rightEval
+                    else
+                        fail(`Cannot re-assign builtins.`)
+                    end
+                end
+            end
+
+            fail(`Cannot assign to undefined variable '{ expr.Left.Reference }'.`)
+            error(`Unreachable.`)
         else
             if leftEval.Type ~= "number" then
                 fail(`Expected LHS of '{ expr.Operator }' operation to be a number, got a { leftEval.Type } instead.`)
@@ -1662,7 +1680,7 @@ local function evaluate(expr: Expression): Value?
         }
 
         if expr.Function.Name then
-            env[expr.Function.Name] = f
+            scopes[#scopes][expr.Function.Name] = f
         end
 
         return f
@@ -1699,6 +1717,7 @@ local function evaluate(expr: Expression): Value?
         return numberValue(#varargs)
 
     elseif expr.Type == "IfCondition" then
+        table.insert(scopes, {})
         local conditionResult = evaluate(expr.Condition) or nilValue()
 
         if conditionResult.Type ~= "boolean" then
@@ -1712,6 +1731,7 @@ local function evaluate(expr: Expression): Value?
             conditionResult = runUnprotected(expr.ElseBody)
         end
 
+        table.remove(scopes)
         return conditionResult
     elseif expr.Type == "ReadIndex" then
         local list = evaluate(expr.List) or nilValue()
@@ -1758,6 +1778,7 @@ end
 
 function caw.run(exprs: { read Expression }): Value?
     callFrames = { { VariadicArguments = {} } }
+    scopes = { env }
 
     local success, data = pcall(runUnprotected, exprs)
 
@@ -1774,7 +1795,7 @@ function caw.run(exprs: { read Expression }): Value?
             _, p = string.find(msg, ".luau:%d+:")
         end
 
-        print(`Protected error: { msg }`)
+        print(msg)
         return nil
     end
 end

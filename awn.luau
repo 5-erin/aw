@@ -53,7 +53,7 @@ type GenericType = {
 type PendingExpansionType = {
     read Kind: "PendingExpansion",
     read Name: string,
-    read Arguments: { read Type },
+    read Arguments: { read Type? },
 }
 
 -- `()`.
@@ -82,8 +82,8 @@ type ListType = {
 -- `<T>(T, U) -> V`.
 type FunctionType = {
     read Kind: "Function",
-    read Generics: { read Type },
-    read Parameters: { read Type },
+    read Generics: { read Type? },
+    read Parameters: { read Type? },
     read Variadic: Type,
     read Returns: Type,
 }
@@ -97,13 +97,13 @@ type NegationType = {
 -- `T | U`.
 type UnionType = {
     read Kind: "Union",
-    read Components: { read Type },
+    read Components: { read Type? },
 }
 
 -- `T & U`.
 type IntersectionType = {
     read Kind: "Intersection",
-    read Components: { read Type },
+    read Components: { read Type? },
 }
 
 type TypeData =
@@ -137,15 +137,15 @@ type NormalizedStringType = {
 }
 
 type NormalizedFunctionComponentType = {
-    read generics: { read Type },
-    read parameters: { read NormalizedType },
+    read generics: { read Type? },
+    read parameters: { read NormalizedType? },
     read variadic: NormalizedType,
     read returns: NormalizedType,
 }
 
 type NormalizedFunctionType = {
     -- `nil` = top 'function' type.
-    read components: { read NormalizedFunctionComponentType }?
+    read components: { read NormalizedFunctionComponentType? }?
 }
 
 export type NormalizedType = {
@@ -234,7 +234,7 @@ local function listType(items: Type)
     }
 end
 
-local function functionType(generics: { read Type }, parameters: { read Type }, variadic: Type, returns: Type)
+local function functionType(generics, parameters, variadic, returns)
     return makeType{
         Kind = "Function",
         Generics = generics,
@@ -879,6 +879,7 @@ end
 
 local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
     if inside[ty] then
+        log(`!!!!!! Recursive normalization: { awn.typeToString(ty) }`)
         return normalize_(errorType, {})
     end
     inside[ty] = true
@@ -1139,7 +1140,7 @@ local function applyBoundsChanges(changes: { read RequiredBoundsChange }): { Typ
     return erroneous
 end
 
-local function intersectApplicableReturns(components: { read NormalizedFunctionComponentType }, argument: NormalizedType): NormalizedType?
+local function intersectApplicableReturns(components: { read NormalizedFunctionComponentType? }, argument: NormalizedType): NormalizedType?
     local applicable = {}
 
     for _, c in components do
@@ -1255,7 +1256,7 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
         local singles = nil
 
         if #cb.parameters == 1 and isNever(cb.variadic) then
-            singles = decomposeToSingletons(cb.parameters[1])
+            singles = decomposeToSingletons(assert(cb.parameters[1]))
         end
 
         if singles then
@@ -1297,12 +1298,12 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
                 if instantiate then
                     local aFn = normalizedFunctionComponentToFunctionType(ca)
                     local bFn = normalizedFunctionComponentToFunctionType(cb)
-                    local instantiated, erroneous, ftyToGeneric, bounds = awn.instantiateGenericsAtCallsite(aFn, bFn, false)
-                    assert(bounds)
+                    local instantiation = awn.instantiateGenericsAtCallsite(aFn, bFn, false)
+                    assert(instantiation.bounds)
 
-                    for _, free in erroneous do
-                        local gen = ftyToGeneric[free]
-                        local bound = bounds[free]
+                    for _, free in instantiation.erroneous do
+                        local gen = instantiation.freeTypeToGeneric[free]
+                        local bound = instantiation.bounds[free]
                         assert(bound)
                         assert(gen)
                         assert(free.Kind == "Free")
@@ -1315,10 +1316,10 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
                         instantiationFailed = true
                     end
 
-                    local instantiatedNorm = normalize(instantiated)
+                    local instantiatedNorm = normalize(instantiation.result)
                     assert(instantiatedNorm.functions and instantiatedNorm.functions.components and #instantiatedNorm.functions.components > 0)
 
-                    ca = instantiatedNorm.functions.components[1]
+                    ca = assert(instantiatedNorm.functions.components[1])
                     -- TODO luau `ca` becoming `any` after this line
                     signature = normalizedFunctionComponentToString(ca)
                     ca = ca :: NormalizedFunctionComponentType
@@ -1336,7 +1337,7 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
                         -- TODO luau cast.
                         table.move(paramResult.requiredBoundsChanges, 1, #paramResult.requiredBoundsChanges, #requiredChanges + 1, requiredChanges :: any)
                     else
-                        local paramStr = normalizationToString(cb.parameters[i])
+                        local paramStr = normalizationToString(assert(cb.parameters[i]))
                         table.insert(
                             failed,
                             `'{ signature }'{ if instantiate then " (instantiation of '" .. nonInstantiated .. "')" else "" }`
@@ -2087,20 +2088,12 @@ typeEnv = {
     string = stringType,
 }
 -- Maps declaration names to types.
-local typeAssociations: { read [string]: { Expression: caw.Expression?, Type: Type }? } = {
-    valuenever = {
-        Type = neverType
-    },
+local typeAssociations: { read [string]: Type? } = {
+    valuenever = neverType,
 
-    print = {
-        Type = functionType({}, {}, unknownType, unitType),
-    },
-    tostring = {
-        Type = functionType({}, { unknownType }, neverType, stringType),
-    }
+    print = functionType({}, {}, unknownType, unitType),
+    tostring = functionType({}, { unknownType }, neverType, stringType),
 }
-
-local localTypeAssociations: { [string]: { Expression: caw.Expression, Type: Type }? } = {}
 
 -- The generics that a type alias is parameterized over.
 local typeEnvGenericParameters: { [Type]: { read Type }? } = {}
@@ -2243,14 +2236,17 @@ type GatherFreeTypeSubstitutionsOptions = {
     read polarity: Polarity,
     read alwaysConcretize: boolean,
     read bounds: { read [Type]: { read upper: Type, read lower: Type }? }?,
+    read freeTypes: { read Type? },
 }
 
 type GatherFreeTypeSubstitutionsState = {
-    options: GatherFreeTypeSubstitutionsOptions,
-    substitutions: { [Type]: Type },
-    generics: { Type },
+    substitutions: { [Type]: Type? },
+    generics: { Type? },
+    interiorFreeTypes: { Type? },
 
-    polarities: { [Type]: Polarity },
+    options: GatherFreeTypeSubstitutionsOptions,
+
+    polarities: { [Type]: Polarity? },
     polarity: Polarity,
     inside: { [Type]: true? },
 }
@@ -2307,7 +2303,13 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
 
         local prevPolarity = state.polarities[ty] or "Unknown"
 
-        if not state.polarities[ty] or not visitedWith(prevPolarity, state.polarity) then
+        -- TODO luau cast.
+        if table.find(state.options.freeTypes :: { Type }, ty) and not state.polarities[ty] or not visitedWith(prevPolarity, state.polarity) then
+            local interiorIndex = table.find(state.interiorFreeTypes, ty)
+            if interiorIndex then
+                table.remove(state.interiorFreeTypes, interiorIndex)
+            end
+
             local polarity = polarize(prevPolarity, state.polarity)
             local normUpper = normalize(upper)
             local replacement
@@ -2321,7 +2323,7 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
                     local gen = genericType()
                     table.insert(state.generics, gen)
 
-                    if isNever(normLower) then
+                    if isNever(normLower) or isExactly(normLower, normUpper).holds then
                         replacement = gen
                     else
                         replacement = makeUnion(gen, lower)
@@ -2425,9 +2427,11 @@ end
 
 local function gatherFreeTypeSubstitutions(opts: GatherFreeTypeSubstitutionsOptions, ty: Type, name: string)
     local state: GatherFreeTypeSubstitutionsState = {
-        options = opts,
         substitutions = {},
         generics = {},
+        interiorFreeTypes = table.clone(opts.freeTypes) :: { Type? },
+
+        options = opts,
 
         polarities = {},
         polarity = opts.polarity,
@@ -2439,19 +2443,44 @@ local function gatherFreeTypeSubstitutions(opts: GatherFreeTypeSubstitutionsOpti
     return state
 end
 
-type InferenceState = {
-    source: string,
-    variadic: Type,
-    returns: Type,
-    explicitlyReturns: boolean,
+type FunctionScope = {
+    read kind: "Function",
+    -- Root function has no parent.
+    read parent: Scope?,
+    read bindings: { [string]: Type? },
+    read freeTypes: { Type? },
+    read variadic: Type,
+    read returns: Type,
+    hasExplicitReturn: boolean,
 }
 
-local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBounds: boolean?, expr: caw.Expression?): (Type, { Type }, { [Type]: Type }, { [Type]: { upper: Type, lower: Type }? }?)
+type BlockScope = {
+    read kind: "Block",
+    read parent: Scope,
+    read bindings: { [string]: Type? },
+}
+
+type Scope = FunctionScope | BlockScope
+
+type InferenceState = {
+    source: string,
+    currentScope: Scope,
+}
+
+type Instantiation = {
+    read result: Type,
+    read erroneous: { read Type? },
+    read freeTypeToGeneric: { read [Type]: Type? },
+    read bounds: { read [Type]: { read upper: Type, lower: Type }? }?
+}
+
+local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBounds: boolean?, expr: caw.Expression?): Instantiation
     local initialFn = fn
     log(`Trying to instantiate '{ typeToString(initialFn) }' with '{ typeToString(callsite) }'`)
 
     local gensToSubstitute = {}
-    local ftyToGeneric = {}
+    local ftyToGeneric: { [Type]: Type } = {}
+    local freeTypes: { Type? } = {}
     log("Generic substitutions:")
 
     if fn.Kind == "Function" then
@@ -2459,6 +2488,7 @@ local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBoun
             local free = freeType()
             gensToSubstitute[gen] = free
             ftyToGeneric[free] = gen
+            table.insert(freeTypes, free)
 
             log(`* { typeToString(gen) } => { typeToString(free) }`)
         end
@@ -2505,6 +2535,7 @@ local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBoun
             alwaysConcretize = true,
             bounds = bounds,
             expression = expr,
+            freeTypes = freeTypes,
         },
         fn,
         "function"
@@ -2525,7 +2556,12 @@ local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBoun
     local instantiation = awn.reduceTypeFunctions(substituteAllIn(fn, concretizationResult.substitutions, {}))
     log(`Instantiation: '{ typeToString(initialFn) }' ~ '{ typeToString(callsite) }' => '{ typeToString(instantiation) }'{ if #erroneous > 0 then " (**erroneous**)" else "" }\n`)
 
-    return instantiation, erroneous, ftyToGeneric, bounds
+    return {
+        result = instantiation,
+        erroneous = erroneous,
+        freeTypeToGeneric = ftyToGeneric,
+        bounds = bounds,
+    }
 end
 
 local function typeAnnotationToType_(span: caw.Span, annotation: caw.TypeAnnotation): Type
@@ -2621,6 +2657,34 @@ local function typeAnnotationToType(span: caw.Span, annotation: caw.TypeAnnotati
     return awn.reduceTypeFunctions(ty)
 end
 
+local function currentFunctionScope(state: InferenceState): FunctionScope
+    local functionScope = state.currentScope
+    while functionScope.kind ~= "Function" do
+        functionScope = assert(functionScope.parent)
+    end
+
+    -- TODO luau assert.
+    assert(functionScope.kind == "Function")
+    return functionScope
+end
+
+local function interiorFreeType(state: InferenceState)
+    local free = freeType()
+
+    local functionScope = currentFunctionScope(state)
+    table.insert(functionScope.freeTypes, free)
+
+    return free
+end
+
+local function blockScope(state: InferenceState): BlockScope
+    return {
+        kind = "Block",
+        parent = state.currentScope,
+        bindings = {},
+    }
+end
+
 local function infer(state: InferenceState, expr: caw.Expression, expected: Type?): Type
     if expr.Type == "Constant" then
         if expr.Constant.Type == "boolean" or expr.Constant.Type == "string" then
@@ -2631,36 +2695,35 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
 
     elseif expr.Type == "Declaration" then
         local anno = if expr.Declaration.Annotation then typeAnnotationToType(expr.span, expr.Declaration.Annotation) else nil
-        local expect = anno or freeType()
 
-        local ty = if expr.Declaration.Value then infer(state, expr.Declaration.Value, expect) else nilType
+        local ty = anno or expected or interiorFreeType(state)
+        local value = if expr.Declaration.Value then infer(state, expr.Declaration.Value, ty) else nilType
 
-        -- TODO luau type error on `ty` when `anno or` is removed
-        localTypeAssociations[expr.Declaration.Name] = {
-            Expression = expr,
-            Type = anno or ty
-        }
+        constrainSubtype(state, if expr.Declaration.Value then expr.Declaration.Value.span else expr.span, value, ty)
+
+        state.currentScope.bindings[expr.Declaration.Name] = anno or ty
         table.insert(typeAssociationsOrdered, expr.Declaration.Name)
-
-        if anno and ty then
-            local span = if expr.Declaration.Value then expr.Declaration.Value.span else expr.span
-            constrainSubtype(state, span, ty, anno)
-        end
 
         return ty
 
     elseif expr.Type == "Reference" then
         local name = expr.Reference
-        local referred = typeAssociations[name] or localTypeAssociations[name]
 
-        if referred then
-            return referred.Type
-        else
-            return errorReport(`Invalid reference '{ name }'.`, expr.span)
+        local scope = state.currentScope
+
+        while scope do
+            local referred = scope.bindings[name]
+            if referred then
+                return referred
+            end
+
+            scope = scope.parent
         end
 
+        return errorReport(`Invalid reference '{ name }'.`, expr.span)
+
     elseif expr.Type == "List" then
-        local itemsTy = if expected and expected.Kind == "List" and expected.Items.Kind ~= "Generic" then expected.Items else freeType()
+        local itemsTy = if expected and expected.Kind == "List" and expected.Items.Kind ~= "Generic" then expected.Items else interiorFreeType(state)
 
         for _, item in expr.List do
             local currentItemTy = infer(state, item, itemsTy)
@@ -2670,7 +2733,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         return listType(itemsTy)
 
     elseif expr.Type == "ReadIndex" then
-        local itemsTy = freeType()
+        local itemsTy = expected or interiorFreeType(state)
 
         local listTy = infer(state, expr.List, listType(itemsTy))
         local indexTy = infer(state, expr.Index, numberType)
@@ -2681,7 +2744,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         return itemsTy
 
     elseif expr.Type == "WriteIndex" then
-        local itemsTy = expected or freeType()
+        local itemsTy = expected or interiorFreeType(state)
 
         local listTy = infer(state, expr.List, listType(itemsTy))
         local indexTy = infer(state, expr.Index, numberType)
@@ -2717,18 +2780,27 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             local value = expr.Right
 
             assert(variable.Type == "Reference")
-            local ref = localTypeAssociations[variable.Reference]
+            local scope = state.currentScope
 
-            if not ref then
-                if typeAssociations[variable.Reference] then
-                    return errorReport(`Cannot assign to builtins.`, variable.span)
-                else
+            while not scope.bindings[variable.Reference] do
+                scope = scope.parent
+
+                if not scope then
                     return errorReport(`Undefined variable '{ variable.Reference }'.`, variable.span)
                 end
             end
+            assert(scope)
 
-            constrainSubtype(state, expr.Right.span, infer(state, value), ref.Type)
-            return ref.Type
+            local ref = scope.bindings[variable.Reference]
+            assert(ref)
+
+            if not scope.parent then
+                errorReport(`Cannot re-assign builtins.`, variable.span)
+                return ref
+            end
+
+            scope.bindings[variable.Reference] = constrainSubtype(state, variable.span, infer(state, value), ref)
+            return ref
 
         elseif expr.Operator == "+" or expr.Operator == "-" or expr.Operator == "*"
             or expr.Operator == "/" or expr.Operator == "//"
@@ -2771,7 +2843,13 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             error(`Cannot infer '{ expr.Operator }' operations.`)
         end
     elseif expr.Type == "Function" then
-        local gens = table.create<<Type>>(#expr.Function.Parameters)
+        local parentScope = state.currentScope
+        local freeTypes = {}
+        local bindings = {}
+        local variadic
+        local returns
+
+        local gens = table.create<<Type?>>(#expr.Function.Parameters)
 
         for _, gen in expr.Function.Generics do
             local genTy = typeAnnotationToType(expr.span, gen)
@@ -2783,49 +2861,52 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
 
         for i, param in expr.Function.Parameters do
             local ty = if param.Annotation then typeAnnotationToType(expr.span, param.Annotation)
-                        else if expected and expected.Kind == "Function" then expected.Parameters[i] or freeType()
-                        else freeType()
+                        else if expected and expected.Kind == "Function" then expected.Parameters[i] or interiorFreeType(state)
+                        else interiorFreeType(state)
 
             params[i] = ty
+            bindings[param.Name] = ty
 
-            localTypeAssociations[param.Name] = {
-                Expression = expr,
-                Type = ty,
-            }
-        end
-
-        local prevVarTy = state.variadic
-        local prevRetTy = state.returns
-        local prevExplicitlyReturns = state.explicitlyReturns
-
-        if expr.Function.ReturnAnnotation then
-            state.returns = typeAnnotationToType(expr.span, expr.Function.ReturnAnnotation)
-        elseif expected and expected.Kind == "Function" then
-            if expected.Returns == nil then
-                state.returns = unitType
-            else
-                state.returns = expected.Returns
+            if ty.Kind == "Free" then
+                table.insert(freeTypes, ty)
             end
-        else
-            state.returns = freeType()
         end
 
         if expr.Function.Variadic.Present then
-            state.variadic = freeType()
+            variadic = freeType()
+            table.insert(freeTypes, variadic)
         else
-            state.variadic = neverType
+            variadic = neverType
         end
 
-        state.explicitlyReturns = false
+        if expr.Function.ReturnAnnotation then
+            returns = typeAnnotationToType(expr.span, expr.Function.ReturnAnnotation)
+        elseif expected and expected.Kind == "Function" then
+            if expected.Returns == nil then
+                returns = unitType
+            else
+                returns = expected.Returns
+            end
+        else
+            returns = freeType()
+            table.insert(freeTypes, returns)
+        end
 
-        local fnTy = functionType(gens, params, state.variadic, state.returns)
+        local functionScope = {
+            kind = "Function",
+            parent = parentScope,
+            bindings = bindings,
+            freeTypes = freeTypes,
+            variadic = variadic,
+            returns = returns,
+            hasExplicitReturn = false,
+        }
+        state.currentScope = functionScope
+
+        local fnTy = functionType(gens, params, variadic, returns)
 
         if expr.Function.Name then
-            localTypeAssociations[expr.Function.Name] = {
-                Type = fnTy,
-                Expression = expr,
-            }
-
+            parentScope.bindings[expr.Function.Name] = fnTy
             table.insert(typeAssociationsOrdered, expr.Function.Name)
         end
 
@@ -2833,20 +2914,14 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             infer(state, expr)
         end
 
-        local retTy = state.returns
-        local varTy = state.variadic
-        local explicitlyReturns = state.explicitlyReturns
-        state.returns = prevRetTy
-        state.variadic = prevVarTy
-        state.explicitlyReturns = prevExplicitlyReturns
+        state.currentScope = parentScope
 
-        if not explicitlyReturns then
-            constrainSubtype(state, expr.span, unitType, retTy)
+        if not functionScope.hasExplicitReturn then
+            constrainSubtype(state, expr.span, unitType, functionScope.returns)
         end
 
         local oldFunction = fnTy
-
-        fnTy = functionType(gens, params, varTy, if typeof(retTy) == "table" then retTy else unitType)
+        fnTy = functionType(gens, params, functionScope.variadic, functionScope.returns)
 
         -- TODO: Doesn't work, we would need to replace `oldFunction` with the substitution of `fnTy`, not `fnTy` itself,
         -- or modify the types in-place, or have some kind of indirection...
@@ -2859,6 +2934,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             expression = expr,
             alwaysConcretize = false,
             polarity = "Positive",
+            freeTypes = functionScope.freeTypes,
         }
 
         log(`{ expr.span.start.line }:{ expr.span.start.column }: Eliminating free types: { typeToString(fnTy) }`)
@@ -2868,6 +2944,12 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             log("Free type substitutions:")
             for fty, ty in generalization.substitutions do
                 log(`* { typeToString(fty) } => { typeToString(ty) }{ if table.find(generalization.generics, ty) then " (introduced generic)" else "" }`)
+            end
+            log("")
+
+            log(`Interior free types:`)
+            for _, free in generalization.interiorFreeTypes do
+                log(`* { typeToString(free) }`)
             end
             log("")
         end
@@ -2893,51 +2975,51 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         end
 
         if expr.Function.Name then
-            localTypeAssociations[expr.Function.Name] = {
-                Type = fnTy,
-                Expression = expr,
-            }
+            parentScope.bindings[expr.Function.Name] = fnTy
         end
 
         log("")
         return fnTy
 
     elseif expr.Type == "Return" then
-        local ty = if expr.Return then infer(state, expr.Return, state.returns) else unitType
-        constrainSubtype(state, if expr.Return then expr.Return.span else expr.span, ty, state.returns)
-        state.explicitlyReturns = true
+        local currentFunction = currentFunctionScope(state)
+
+        local ty = if expr.Return then infer(state, expr.Return, currentFunction.returns) else unitType
+        constrainSubtype(state, if expr.Return then expr.Return.span else expr.span, ty, currentFunction.returns)
+        currentFunction.hasExplicitReturn = true
 
         -- The evaluation of `return` is not observable (e.g. `let x = return 5`).
         return neverType
 
     elseif expr.Type == "Call" then
+        local currentFunction = currentFunctionScope(state)
         local fnTy = infer(state, expr.Call.Subject)
         local arguments = table.create<<Type>>(#expr.Call.Arguments)
         local variadic = neverType
 
         for i, a in expr.Call.Arguments do
             if a.Type == "VariadicArguments" then
-                if state.variadic.Kind ~= "never" then
-                    variadic = state.variadic
-                else
-                    errorReport(`Cannot use '...' outside of functions.`, a.span)
-                end
+                variadic = currentFunction.variadic
             else
-                local expect = (fnTy.Kind == "Function" and fnTy.Parameters[i]) or freeType()
+                local expect = (fnTy.Kind == "Function" and fnTy.Parameters[i]) or nil
                 arguments[i] = infer(state, a, expect)
             end
         end
 
-        local callsiteTy = functionType({}, arguments, variadic, expected or freeType())
+        local callsiteTy = functionType({}, arguments, variadic, expected or interiorFreeType(state))
 
         log(`{ expr.span.start.line }:{ expr.span.start.column }: Instantiating '{ typeToString(fnTy) }' with '{ typeToString(callsiteTy) }'`)
 
-        local erroneous, ftyToGeneric
-        fnTy, erroneous, ftyToGeneric = instantiateGenericsAtCallsite(fnTy, callsiteTy, true, expr)
+        local instantiation = instantiateGenericsAtCallsite(fnTy, callsiteTy, true, expr)
+        fnTy = instantiation.result
 
-        if #erroneous > 0 then
-            for _, free in erroneous do
-                local gen = ftyToGeneric[free]
+        for free, _ in instantiation.freeTypeToGeneric do
+            table.insert(currentFunction.freeTypes, free)
+        end
+
+        if #instantiation.erroneous > 0 then
+            for _, free in instantiation.erroneous do
+                local gen = instantiation.freeTypeToGeneric[free]
                 assert(free.Kind == "Free")
 
                 local target = if gen then `'{ awn.typeToString(gen) }'` else "Argument"
@@ -3035,7 +3117,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
                 errorReport(failure.message, failure.span)
             end
 
-            local returnsNorm = normFn.functions.components[1].returns
+            local returnsNorm = assert(normFn.functions.components[1]).returns
             local returns = normalizationToType(returnsNorm)
 
             if returns.Kind == "Unit" and expected then
@@ -3104,6 +3186,9 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         end
 
     elseif expr.Type == "IfCondition" then -- TODO luau cast?
+        local parentScope = state.currentScope
+        state.currentScope = blockScope(state)
+
         infer(state, expr.Condition)
 
         local result = unitType
@@ -3128,15 +3213,17 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             constrainSubtype(state, expr.span, result, expected)
         end
 
+        state.currentScope = parentScope
         return result
 
     elseif expr.Type == "VariadicArguments" then
-        return state.variadic
+        return currentFunctionScope(state).variadic
+
     elseif expr.Type == "VariadicSelection" then
         local selector = infer(state, expr.Selection)
         constrainSubtype(state, expr.Selection.span, selector, numberType)
 
-        return state.variadic
+        return currentFunctionScope(state).variadic
 
     elseif expr.Type == "VariadicLength" then
         return numberType
@@ -3450,9 +3537,9 @@ local function dumpResults(state: InferenceState)
     print("")
 
     for _, k in typeAssociationsOrdered do
-        local t = localTypeAssociations[k]
+        local t = state.currentScope.bindings[k]
         if t then
-            print(`{ k }: { t.Type.AliasName or typeToString(reduceTypeFunctions(t.Type)) }`)
+            print(`{ k }: { t.AliasName or typeToString(reduceTypeFunctions(t)) }`)
         end
     end
 
@@ -3482,23 +3569,37 @@ end
 export type SolverResult = {
     read typeErrors: { read caw.Diagnostic? },
     read localTypeEnv: { read [string]: Type? },
-    read localTypeAssociations: { read [string]: { read Expression: caw.Expression, read Type: Type }? }
+    read localTypeAssociations: { read [string]: Type? },
 }
 
 function awn.run(source: string, expressions: { read caw.Expression }, options: { read LogInference: boolean, read DumpResults: boolean? }): SolverResult
     localTypeEnv = {}
     table.clear(typeEnvOrdered)
-    localTypeAssociations = {}
-    table.clear(typeAssociationsOrdered)
     typeErrors = {}
 
     logInference = options.LogInference
 
     local state: InferenceState = {
         source = source,
-        variadic = neverType, -- Top-level scope receives no arguments.
-        returns = unitType,   -- Top-level scope cannot return anything.
-        explicitlyReturns = false,
+        currentScope = {
+            kind = "Function",
+
+            -- Globals.
+            parent = {
+                kind = "Function",
+                bindings = typeAssociations,
+                variadic = neverType,
+                returns = neverType,
+                hasExplicitReturn = false,
+                freeTypes = {},
+            },
+
+            bindings = {},
+            variadic = neverType, -- Top-level scope receives no arguments.
+            returns = unitType,   -- Top-level scope should not return anything.
+            hasExplicitReturn = false,
+            freeTypes = {},
+        },
     }
 
     for _, expr in expressions do
@@ -3512,7 +3613,7 @@ function awn.run(source: string, expressions: { read caw.Expression }, options: 
     return {
         typeErrors = typeErrors,
         localTypeEnv = localTypeEnv,
-        localTypeAssociations = localTypeAssociations,
+        localTypeAssociations = state.currentScope.bindings,
     }
 end
 

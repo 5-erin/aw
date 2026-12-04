@@ -13,7 +13,7 @@ export type Value =
         read Value:
             | {
                 read IsLuau: true,
-                read Function: ({ Value }) -> Value?,
+                read Function: ({ Value }) -> Value,
               }
             | {
                 read IsLuau: false,
@@ -28,6 +28,10 @@ export type Value =
       }
 
 export type LiteralValue =
+    | {
+        read Type: "Unit",
+        read Value: nil,
+      }
     | {
         read Type: "nil",
         read Value: nil,
@@ -1254,14 +1258,21 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
             }, token)
         end
     elseif token.Type == "(" then
-        local inner = parseExpression(state)
-        local closeParentheses = nextToken(state)
+        local maybeClosingParentheses, consumeCloseParentheses = peekNextToken(state)
 
-        if (not inner or inner.Type ~= "InvalidSyntax") and closeParentheses.Type ~= ")" then
-            state.Report(`Expected closing parentheses, got '{ tokenToString(closeParentheses) }'`, closeParentheses)
+        if maybeClosingParentheses.Type == ")" then
+            consumeCloseParentheses()
+            primary = ex({ Type = "Constant", Constant = { Type = "Unit" } }, { span = { start = token.span.start, stop = maybeClosingParentheses.span.stop } })
+        else
+            local inner = parseExpression(state)
+            local closeParentheses = nextToken(state)
+
+            if (not inner or inner.Type ~= "InvalidSyntax") and closeParentheses.Type ~= ")" then
+                state.Report(`Expected closing parentheses, got '{ tokenToString(closeParentheses) }'`, closeParentheses)
+            end
+
+            primary = inner
         end
-
-        primary = inner
 
     elseif token.Type == "EndOfFile" then
         return nil
@@ -1315,7 +1326,7 @@ function caw.parse(program: string): ParseResult
     return { errors = errors, expressions = exprs }
 end
 
-local function makeLuauFuncValue(fn: ({ Value }) -> Value?): Value
+local function makeLuauFuncValue(fn: ({ Value }) -> Value): Value
     return {
         Type = "function",
         Value = {
@@ -1344,9 +1355,15 @@ function caw.valueToString(v: Value)
         end
 
         return `\[ { table.concat(items, ", ") } \]`
+    elseif v.Type == "Unit" then
+        return "()"
     else
         return tostring(if v.Type == "Function" then "function" else v.Value)
     end
+end
+
+local function unitValue(): Value
+    return { Type = "Unit" }
 end
 
 local function nilValue(): Value
@@ -1376,7 +1393,7 @@ local env: { [string]: Value? } = {
         str = string.sub(str, 1, #str - 1)
         print(str)
 
-        return nil
+        return unitValue()
     end),
 
     typeof = makeLuauFuncValue(function(args)
@@ -1423,7 +1440,7 @@ local env: { [string]: Value? } = {
             l.Value[i] = init
         end
 
-        return nil
+        return unitValue()
     end),
 }
 
@@ -1437,7 +1454,7 @@ local callFrames: { CallFrame } = {}
 local scopes: { Scope } = { env }
 local runUnprotected
 
-local function evaluate(expr: Expression): Value?
+local function evaluate(expr: Expression): Value
     assert(expr.Type ~= "InvalidSyntax")
 
     local function fail(msg): never
@@ -1689,7 +1706,7 @@ local function evaluate(expr: Expression): Value?
 
         error({
             NormalReturn = true,
-            NormalReturnValue = if expr.Return then evaluate(expr.Return) else nil,
+            NormalReturnValue = if expr.Return then evaluate(expr.Return) else unitValue(),
         })
     elseif expr.Type == "List" then
         local values = table.create<<Value>>(#expr.List)
@@ -1718,7 +1735,7 @@ local function evaluate(expr: Expression): Value?
 
     elseif expr.Type == "IfCondition" then
         table.insert(scopes, {})
-        local conditionResult = evaluate(expr.Condition) or nilValue()
+        local conditionResult = evaluate(expr.Condition)
 
         if conditionResult.Type ~= "boolean" then
             fail(`Expected boolean for condition, got { conditionResult.Type }.`)
@@ -1760,8 +1777,8 @@ local function evaluate(expr: Expression): Value?
     end
 end
 
-function runUnprotected(exprs: { read Expression }): Value?
-    local last = nil
+function runUnprotected(exprs: { read Expression }): Value
+    local last = unitValue()
 
     for _, expr in exprs do
         local result = evaluate(expr)
@@ -1776,7 +1793,7 @@ function runUnprotected(exprs: { read Expression }): Value?
     return last
 end
 
-function caw.run(exprs: { read Expression }): Value?
+function caw.run(exprs: { read Expression }): Value
     callFrames = { { VariadicArguments = {} } }
     scopes = { env }
 
@@ -1796,7 +1813,7 @@ function caw.run(exprs: { read Expression }): Value?
         end
 
         print(msg)
-        return nil
+        return unitValue()
     end
 end
 

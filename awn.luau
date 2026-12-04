@@ -56,15 +56,10 @@ type PendingExpansionType = {
     read Arguments: { read Type? },
 }
 
--- `()`.
-type UnitType = {
-    read Kind: "Unit",
-}
-
 -- `nil`, `boolean`, `number`, `string`, `list`, `function`.
 type PrimitiveType = {
     read Kind: "Primitive",
-    read Primitive: "nil" | "boolean" | "number" | "string" | "list" | "function"
+    read Primitive: "Unit" | "nil" | "boolean" | "number" | "string" | "list" | "function"
 }
 
 -- `true`, `"hello"`.
@@ -110,7 +105,6 @@ type TypeData =
     | ErrorType
     | NeverType
     | UnknownType
-    | UnitType
     | PrimitiveType
     | ListType
     | SingletonType
@@ -122,7 +116,9 @@ type TypeData =
     | IntersectionType
     | FreeType
 
-export type Type = { AliasName: string? } & TypeData
+type TypeShared = { AliasName: string? }
+
+export type Type = TypeData & TypeShared
 
 type NormalizedBooleanType = {
     read hasTrue: boolean,
@@ -184,7 +180,7 @@ end
 local errorType = makeType{ Kind = "error" }
 local neverType = makeType{ Kind = "never" }
 local unknownType = makeType{ Kind = "unknown" }
-local unitType = makeType{ Kind = "Unit" }
+local unitType = makeType{ Kind = "Primitive", Primitive = "Unit" }
 local nilType = makeType{ Kind = "Primitive", Primitive = "nil" }
 local booleanType = makeType{ Kind = "Primitive", Primitive = "boolean" }
 local numberType = makeType{ Kind = "Primitive", Primitive = "number" }
@@ -912,10 +908,10 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
 
         nowPending[ty] = normalizedUnknown()
         pending = nowPending
-    elseif ty.Kind == "Unit" then
-        units = true
     elseif ty.Kind == "Primitive" then
-        if ty.Primitive == "nil" then
+        if ty.Primitive == "Unit" then
+            units = true
+        elseif ty.Primitive == "nil" then
             nils = true
         elseif ty.Primitive == "boolean" then
             booleans.hasTrue = true
@@ -1752,10 +1748,12 @@ local function typeToString_(ty: Type, state: ToStringState): string
         str = "never"
     elseif ty.Kind == "unknown" then
         str = "unknown"
-    elseif ty.Kind == "Unit" then
-        str = "()"
     elseif ty.Kind == "Primitive" then
-        str = ty.Primitive
+        if ty.Primitive == "Unit" then
+            str = "()"
+        else
+            str = ty.Primitive
+        end
     elseif ty.Kind == "List" then
         str = `\{ { typeToString_(ty.Items, state) } }`
     elseif ty.Kind == "Singleton" then
@@ -2738,6 +2736,8 @@ local function blockScope(state: InferenceState): BlockScope
         bindings = {},
     }
 end
+
+type ControlFlow = "Passes" | "Returns"
 
 local function infer(state: InferenceState, expr: caw.Expression, expected: Type?): Type
     if expr.Type == "Constant" then

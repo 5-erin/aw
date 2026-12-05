@@ -2509,7 +2509,6 @@ type FunctionScope = {
     read freeTypes: { Type? },
     read variadic: Type,
     read returns: Type,
-    hasExplicitReturn: boolean,
 }
 
 type Scope = GlobalScope | BlockScope | FunctionScope
@@ -2737,8 +2736,6 @@ local function blockScope(state: InferenceState): BlockScope
     }
 end
 
-type ControlFlow = "Passes" | "Returns"
-
 local function infer(state: InferenceState, expr: caw.Expression, expected: Type?): Type
     if expr.Type == "Constant" then
         if expr.Constant.Type == "boolean" or expr.Constant.Type == "string" then
@@ -2957,7 +2954,6 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             freeTypes = freeTypes,
             variadic = variadic,
             returns = returns,
-            hasExplicitReturn = false,
         }
         state.currentScope = functionScope
 
@@ -2968,15 +2964,21 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             table.insert(typeAssociationsOrdered, expr.Function.Name)
         end
 
-        for _, expr in expr.Function.Body do
-            infer(state, expr)
+        for i, inner in expr.Function.Body do
+            local ty = infer(state, inner)
+
+            -- Functions may either return what a `return` expression within them provides, or their terminal expression.
+            if i == #expr.Function.Body then
+                constrainSubtype(state, expr.span, ty, functionScope.returns)
+            end
+        end
+
+        -- Functions return `()` implicitly.
+        if #expr.Function.Body == 0 then
+            constrainSubtype(state, expr.span, unitType, functionScope.returns)
         end
 
         state.currentScope = parentScope
-
-        if not functionScope.hasExplicitReturn then
-            constrainSubtype(state, expr.span, unitType, functionScope.returns)
-        end
 
         local oldFunction = fnTy
         fnTy = functionType(gens, params, functionScope.variadic, functionScope.returns)
@@ -3044,7 +3046,6 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
 
         local ty = if expr.Return then infer(state, expr.Return, currentFunction.returns) else unitType
         constrainSubtype(state, if expr.Return then expr.Return.span else expr.span, ty, currentFunction.returns)
-        currentFunction.hasExplicitReturn = true
 
         -- The evaluation of `return` is not observable (e.g. `let x = return 5`).
         return neverType
@@ -3650,7 +3651,6 @@ function awn.run(source: string, expressions: { read caw.Expression }, options: 
             bindings = {},
             variadic = neverType, -- Top-level scope receives no arguments.
             returns = unitType,   -- Top-level scope should not return anything.
-            hasExplicitReturn = false,
             freeTypes = {},
         },
     }

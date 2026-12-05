@@ -2968,6 +2968,8 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             local ty = infer(state, inner)
 
             -- Functions may either return what a `return` expression within them provides, or their terminal expression.
+            -- TODO: We need to do some analysis to determine terminal expressions. These include `return`, but also
+            -- the branches of `if`s if the `if` is e.g. at the top-level.
             if i == #expr.Function.Body then
                 constrainSubtype(state, expr.span, ty, functionScope.returns)
             end

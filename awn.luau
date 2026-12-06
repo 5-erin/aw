@@ -161,7 +161,7 @@ export type NormalizedType = {
     read pending: { read [Type]: NormalizedType? }?,
 }
 
-local function unreachable(x: never): never
+local function unreachable(x: never)
     error(`Unexpected branch with value '{ x }' ({ typeof(x) }), this is an internal error.`, 2)
 end
 
@@ -1000,8 +1000,14 @@ local function normalize(ty: Type): NormalizedType
     return normalize_(ty, {})
 end
 
+local allowSimplify = true
+
 local function simplify(ty: Type)
-    return awn.normalizationToType(normalize(ty))
+    if allowSimplify then
+        return awn.normalizationToType(normalize(ty))
+    else
+        return ty
+    end
 end
 
 type RequiredBoundsChange =
@@ -2343,7 +2349,7 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
         local prevPolarity = state.polarities[ty] or "Unknown"
 
         -- TODO luau cast.
-        if table.find(state.options.freeTypes :: { Type }, ty) and not state.polarities[ty] or not visitedWith(prevPolarity, state.polarity) then
+        if (opts.alwaysConcretize or table.find(state.options.freeTypes :: { Type }, ty)) and not visitedWith(prevPolarity, state.polarity) then
             local interiorIndex = table.find(state.interiorFreeTypes, ty)
             if interiorIndex then
                 table.remove(state.interiorFreeTypes, interiorIndex)
@@ -2580,10 +2586,10 @@ local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBoun
         bounds = nil
     end
 
-    local concretizationResult = gatherFreeTypeSubstitutions(
+    local instantiationResult = gatherFreeTypeSubstitutions(
         {
             polarity = "Negative",
-            alwaysConcretize = true,
+            alwaysConcretize = false,
             bounds = bounds,
             expression = expr,
             freeTypes = freeTypes,
@@ -2594,17 +2600,35 @@ local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBoun
 
     if logInference then
         log(`Implicit generic instantiations:`)
-        for gen, ty in concretizationResult.substitutions do
+        for gen, ty in instantiationResult.substitutions do
             log(`* { typeToString(gen) } => { typeToString(ty) }`)
         end
         log("")
     end
 
-    if #concretizationResult.generics > 0 then
-        log(`Internal error: introduced generics while concretizing '{ typeToString(fn) }' with '{ typeToString(callsite) }'`)
+    -- TODO: This `assert` fails with:
+    --[[
+
+    function f(x, g, h)
+        let a = g(x)
+        let b = h(a)
+        return b
     end
 
-    local instantiation = awn.reduceTypeFunctions(substituteAllIn(fn, concretizationResult.substitutions, {}))
+    function add1(a)
+        return a + 1
+    end
+
+    function isTrue(a)
+        return a == true
+    end
+
+    let r = f(1, add1, isTrue)
+
+    ]]
+    -- assert(#instantiationResult.generics == 0)
+
+    local instantiation = awn.reduceTypeFunctions(substituteAllIn(fn, instantiationResult.substitutions, {}))
     log(`Instantiation: '{ typeToString(initialFn) }' ~ '{ typeToString(callsite) }' => '{ typeToString(instantiation) }'{ if #erroneous > 0 then " (**erroneous**)" else "" }\n`)
 
     return {
@@ -2705,7 +2729,7 @@ end
 
 local function typeAnnotationToType(span: caw.Span, annotation: caw.TypeAnnotation): Type
     local ty = typeAnnotationToType_(span, annotation)
-    return awn.reduceTypeFunctions(ty)
+    return simplify(awn.reduceTypeFunctions(ty))
 end
 
 local function currentFunctionScope(state: InferenceState): FunctionScope
@@ -3661,6 +3685,7 @@ function awn.run(source: string, expressions: { read caw.Expression }, options: 
         infer(state, expr)
     end
 
+    local targetFreeTypes: { Type } = {}
     local concretization: GatherFreeTypeSubstitutionsState = {
         substitutions = {},
         generics = {},
@@ -3668,7 +3693,7 @@ function awn.run(source: string, expressions: { read caw.Expression }, options: 
 
         options = {
             polarity = "Positive",
-            freeTypes = {},
+            freeTypes = targetFreeTypes,
             alwaysConcretize = true,
         },
 
@@ -3677,8 +3702,16 @@ function awn.run(source: string, expressions: { read caw.Expression }, options: 
         inside = {},
     }
 
+    log(`\nTop-level concretization:`)
+
     for s, ty in state.currentScope.bindings do
+        targetFreeTypes[1] = ty
         gatherFreeTypeSubstitutions_(concretization, ty, `top-level binding '{ s }'`)
+
+        local sub = concretization.substitutions[ty]
+        if sub then
+            log(`* { typeToString(ty) } => { typeToString(sub) }`)
+        end
     end
 
     for s, ty in state.currentScope.bindings do

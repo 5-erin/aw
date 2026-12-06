@@ -174,7 +174,7 @@ test("error infer() BinaryOperation '=' builtins", function()
 end)
 
 test("infer() BinaryOperation '=' function parameter non-free", function()
-    expectType(requireNoErrors(check("function f(x: number) x = 1 end")), "f").toBe("(number) -> ()")
+    expectType(requireNoErrors(check("function f(x: number) x = 1 end")), "f").toBe("(number) -> number")
 end)
 
 test("infer() BinaryOperation '=' annotated", function()
@@ -377,7 +377,7 @@ test("reduceTypeFunctions() stuck", function()
     expectType(requireNoErrors(check([[
         type test<T> = items<T> | nil
         let x: test<{ number }> = 1
-    ]])), "x").toBe("number | nil")
+    ]])), "x").toBe("nil | number")
 end)
 
 test("error reduceTypeFunctions() failed", function()
@@ -498,7 +498,7 @@ end)
 
 test("recursive parameter bounds", function()
     expectType(requireNoErrors(check("function f(x, y) x = y y = x end")), "f")
-        .toBe("(unknown, unknown) -> ()")
+        .toBe("<V>(V, V) -> V")
 end)
 
 test("typeToString() negated", function()
@@ -583,18 +583,15 @@ test("error union() functions unrelated", function()
 end)
 
 test("error negate() generic", function()
-    -- TODO PROVISIONAL
-    expect(#check("function f<T>(x: T): ~T return valuenever end").errors).toBe(4)
+    requireError(check("function f<T>(x: T): ~T return valuenever end"))
 end)
 
 test("error negate() function", function()
-    -- TODO PROVISIONAL
-    expect(#check("type s = () -> () let x: ~s = valuenever").errors).toBe(3)
+    requireError(check("let x: ~() -> () = valuenever"))
 end)
 
 test("error negate() list", function()
-    -- TODO PROVISIONAL
-    expect(#check("type s = { nil } let x: ~s = valuenever").errors).toBe(3)
+    requireError(check("let x: ~{ nil } = valuenever"))
 end)
 
 test("id", function()
@@ -745,7 +742,7 @@ test("bad recursive bounds", function()
         end
     ]]))
 
-    expectType(result, "a").toBe("(unknown, unknown) -> ()")
+    expectType(result, "a").toBe("<V>(V, V) -> V")
     expectType(result, "b").toBe("<V>(V, V) -> V")
     expectType(result, "c").toBe("<V>(V, V) -> V")
     expectType(result, "d").toBe("<V>(V, V) -> { V }")

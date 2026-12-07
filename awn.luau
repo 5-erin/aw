@@ -190,14 +190,14 @@ local topFunctionType = makeType{ Kind = "Primitive", Primitive = "function" }
 
 local freeTypeCounter = 0
 
-local function freeType(upper: Type?, lower: Type?)
+local function freeType()
     freeTypeCounter += 1
 
     return makeType{
         Kind = "Free",
         Id = freeTypeCounter,
-        UpperBound = upper or unknownType,
-        LowerBound = lower or neverType,
+        UpperBound = unknownType,
+        LowerBound = neverType,
     }
 end
 
@@ -1354,6 +1354,7 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
                                     .. ` was expected.`
                             )
                         end
+
                         instantiationFailed = true
                     end
 
@@ -1361,9 +1362,7 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
                     assert(instantiatedNorm.functions and instantiatedNorm.functions.components and #instantiatedNorm.functions.components > 0)
 
                     ca = assert(instantiatedNorm.functions.components[1])
-                    -- TODO luau `ca` becoming `any` after this line
                     signature = normalizedFunctionComponentToString(ca)
-                    ca = ca :: NormalizedFunctionComponentType
                 end
 
                 if instantiationFailed then
@@ -2688,7 +2687,7 @@ local function typeAnnotationToType_(span: caw.Span, annotation: caw.TypeAnnotat
             params[i] = typeAnnotationToType_(span, param)
         end
 
-        return functionType(gens, params, variadic, if annotation.Returns then typeAnnotationToType_(span, annotation.Returns) else unitType)
+        return functionType(gens, params, variadic, typeAnnotationToType_(span, annotation.Returns))
 
     elseif annotation.Kind == "AliasInstantiation" then
         local arguments = table.create<<Type>>(#annotation.Arguments)
@@ -2719,8 +2718,6 @@ local function typeAnnotationToType_(span: caw.Span, annotation: caw.TypeAnnotat
         end
 
         return intersectionType(components)
-    elseif annotation.Kind == "Variadic" then
-        return errorReport(`'...' is not allowed here.`, span)
     else
         unreachable(annotation.Kind)
         error(`Unreachable.`)
@@ -2923,7 +2920,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         end
     elseif expr.Type == "Function" then
         local parentScope = state.currentScope
-        local freeTypes = {}
+        local freeTypes: { Type? } = {}
         local bindings = {}
         local variadic
         local returns

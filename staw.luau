@@ -768,6 +768,18 @@ test("higher order function", function()
     ]])), "f").toBe("<V, W>(V, (V) -> W) -> W")
 end)
 
+test("return lower bounds generic", function()
+    expectType(requireNoErrors(check([[
+        function f(x, y, c)
+            if c then
+                return x
+            else
+                return y
+            end
+        end
+    ]])), "f").toBe("<V>(V, unknown, unknown) -> V") -- TODO PROVISIONAL
+end)
+
 local function runTests(prefix: string?)
     if prefix then
         print(`Running all tests with prefix "{ prefix }".\n`)

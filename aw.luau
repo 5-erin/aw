@@ -75,6 +75,7 @@ local snProgram = [[
 
 let a_pushtype: (number) -> () = function(ax)
     let ay = ax .. ", world!" -- We report a type error here instead of `function(ax)` because `ax` was inferred as `number` by just the function assignment.
+    return
 end
 
 -- We can infer the return type as being `"One" | nil`.

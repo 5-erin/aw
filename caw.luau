@@ -139,62 +139,67 @@ type ErroneousAnnotation = {
     read Kind: "Error",
 }
 
--- `()` in function return annotations.
+-- `()`.
 type UnitTypeAnnotation = {
     read Kind: "Unit",
 }
 
+-- <Identifier>.
 type ReferenceAnnotation = {
     read Kind: "Reference",
     read Reference: string,
 }
 
+-- `true`, `false`, `"hello"`.
 type SingletonTypeAnnotation = {
     read Kind: "Singleton",
     read Value: string | boolean,
 }
 
+-- `{ T }`.
 type ListTypeAnnotation = {
     read Kind: "List",
     read Items: TypeAnnotation,
 }
 
+-- `T` in `<T>() -> ()`.
 type GenericTypeAnnotation = {
     read Kind: "Generic",
     read Name: string,
 }
 
+-- `[<T>](T, U, ...V) -> ()|W`.
 type FunctionTypeAnnotation = {
     read Kind: "Function",
     read Generics: { read GenericTypeAnnotation },
     read Parameters: { read TypeAnnotation },
     read Variadic: TypeAnnotation?,
-    read Returns: TypeAnnotation?,
+    read Returns: TypeAnnotation,
 }
 
+-- `T<U>`.
 type AliasInstantiationTypeAnnotation = {
     read Kind: "AliasInstantiation",
     read Name: string,
     read Arguments: { read TypeAnnotation },
 }
 
+-- `~T`.
 type NegationTypeAnnotation = {
     read Kind: "Negation",
     read Negated: TypeAnnotation,
 }
 
+-- `T | U`.
 type UnionTypeAnnotation = {
     read Kind: "Union",
     read Components: { read TypeAnnotation },
 }
 
+-- `T & U`.
 type IntersectionTypeAnnotation = {
     read Kind: "Intersection",
     read Components: { read TypeAnnotation },
-}
-
-type VariadicTypeAnnotation = {
-    read Kind: "Variadic",
 }
 
 export type TypeAnnotation =
@@ -209,7 +214,6 @@ export type TypeAnnotation =
     | NegationTypeAnnotation
     | UnionTypeAnnotation
     | IntersectionTypeAnnotation
-    | VariadicTypeAnnotation
 
 type FunctionParameter = {
     read Name: string,
@@ -222,6 +226,7 @@ type FunctionVariadicParameter = {
 }
 
 type ExpressionData =
+    -- `let x [: T] [ = y]`.
     | {
         read Type: "Declaration",
         read Declaration: {
@@ -230,14 +235,17 @@ type ExpressionData =
             read Annotation: TypeAnnotation?,
         },
       }
+    -- `1`, `nil`, `"hello"`.
     | {
         read Type: "Constant",
         read Constant: LiteralValue,
       }
+    -- `x`.
     | {
         read Type: "Reference",
         read Reference: string,
       }
+    -- `f(x, y)`.
     | {
         read Type: "Call",
         read Call: {
@@ -245,28 +253,33 @@ type ExpressionData =
             read Arguments: { read Expression },
         },
       }
+    -- `x (op) y`.
     | {
         read Type: "BinaryOperation",
         read Operator: keyof<typeof(operators)>,
         read Left: Expression,
         read Right: Expression,
       }
+    -- `(op) x`.
     | {
         read Type: "UnaryOperation",
         read Operator: "-" | "#",
         read Operand: Expression,
       }
+    -- `x[y]`.
     | {
         read Type: "ReadIndex",
         read List: Expression,
         read Index: Expression,
       }
+    -- `x[y] = z`.
     | {
         read Type: "WriteIndex",
         read List: Expression,
         read Index: Expression,
         read Value: Expression,
       }
+    -- `function [f][<T, U>](x, y [: V], ... [: W])[: T] ... end`.
     | {
         read Type: "Function",
         read Function: {
@@ -278,30 +291,37 @@ type ExpressionData =
             read Body: { Expression },
         },
       }
+    -- `return [x]`.
     | {
         read Type: "Return",
         read Return: Expression?,
       }
+    -- `{ ... }`.
     | {
         read Type: "List",
         read List: { read Expression },
       }
+    -- `...`.
     | {
         read Type: "VariadicArguments",
       }
+    -- `...[x]`.
     | {
         read Type: "VariadicSelection",
         read Selection: Expression,
       }
+    -- `#...`.
     | {
         read Type: "VariadicLength",
       }
+    -- `if x then ... [else ...] end`.
     | {
         read Type: "IfCondition",
         read Condition: Expression,
         read IfBody: { read Expression },
         read ElseBody: { read Expression }?,
       }
+    -- `type x = T`.
     | {
         read Type: "TypeAliasDeclaration",
         read Name: string,
@@ -605,13 +625,7 @@ local function parseGenericParameterList(state: ParseState): { read GenericTypeA
 end
 
 function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic: boolean?): TypeAnnotation
-    local annotation, consumeAnnotation = peekNextToken(state)
-
-    -- Prevents excessive parse errors with e.g. "let x: (...) -> ()".
-    if annotation.Type ~= ")" then
-        consumeAnnotation()
-    end
-
+    local annotation = nextToken(state)
     local ty: TypeAnnotation? = nil
 
     if annotation.Type == "Identifier" then
@@ -701,20 +715,20 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
         local parens, consumeParens = peekNextToken(state)
 
         while parens.Type ~= ")" do
-            if parens.Type == "EndOfFile" or parens.Type == "=" then
+            if parens.Type == "EndOfFile" or parens.Type == "->" or parens.Type == "=" then
                 state.Report(`Expected ')', got '{ tokenToString(parens) }' instead.`, parens)
-                return { Kind = "Error" }
+                return { Kind = "Function", Generics = {}, Parameters = params, Variadic = variadic, Returns = { Kind = "Unit" } }
             end
 
-            local param = parseTypeAnnotation(state, nil, true)
-
-            if param.Kind == "Variadic" then
+            if parens.Type == "..." then
                 definitelyFunction = true
+                consumeParens()
                 variadic = parseTypeAnnotation(state) -- `T` of `...T`.
 
                 parens, consumeParens = peekNextToken(state)
                 continue -- Must be at the end of the parameter list.
             else
+                local param = parseTypeAnnotation(state, nil, true)
                 table.insert(params, param)
             end
 
@@ -734,10 +748,6 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
             consumeArrow()
 
             local returns = parseTypeAnnotation(state)
-
-            if returns.Kind == "Unit" then
-                returns = nil
-            end
 
             ty = {
                 Kind = "Function",
@@ -765,12 +775,6 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
             Kind = "List",
             Items = itemTy,
         }
-    elseif annotation.Type == "..." then
-        if allowVariadic then
-            ty = { Kind = "Variadic" :: "Variadic" }
-        else
-            state.Report(`Unexpected '...', it is only valid in function parameter lists.`, annotation)
-        end
     else
         state.Report(`Expected annotation, got '{ tokenToString(annotation) }'.`, annotation)
     end

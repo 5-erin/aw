@@ -159,7 +159,8 @@ type SingletonTypeAnnotation = {
 -- `{ T }`.
 type ListTypeAnnotation = {
     read Kind: "List",
-    read Items: TypeAnnotation,
+    read Read: TypeAnnotation?,
+    read Write: TypeAnnotation?,
 }
 
 -- `T` in `<T>() -> ()`.
@@ -764,7 +765,29 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
             ty = params[1] or { Kind = "Unit" :: "Unit" }
         end
     elseif annotation.Type == "{" then
-        local itemTy = parseTypeAnnotation(state)
+        local readTy
+        local writeTy
+        local hadAccessToken = false
+
+        local maybeAccessToken, consumeAccessToken = peekNextToken(state)
+        if maybeAccessToken.Type == "Identifier" then
+            if maybeAccessToken.Identifier == "read" then
+                hadAccessToken = true
+                consumeAccessToken()
+                readTy = parseTypeAnnotation(state)
+
+            elseif maybeAccessToken.Identifier == "write" then
+                hadAccessToken = true
+                consumeAccessToken()
+                writeTy = parseTypeAnnotation(state)
+            end
+        end
+
+        if not hadAccessToken then
+            local itemsTy = parseTypeAnnotation(state)
+            readTy, writeTy = itemsTy, itemsTy
+        end
+
         local closeCurly = nextToken(state)
 
         if closeCurly.Type ~= "}" then
@@ -773,7 +796,8 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
 
         ty = {
             Kind = "List",
-            Items = itemTy,
+            Read = readTy,
+            Write = writeTy,
         }
     else
         state.Report(`Expected annotation, got '{ tokenToString(annotation) }'.`, annotation)

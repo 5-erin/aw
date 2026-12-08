@@ -71,7 +71,8 @@ type SingletonType = {
 -- `{ T }`.
 type ListType = {
     read Kind: "List",
-    read Items: Type,
+    read Read: Type,
+    read Write: Type,
 }
 
 -- `<T>(T, U) -> V`.
@@ -132,6 +133,16 @@ type NormalizedStringType = {
     read singletons: { read [string]: nil | true },
 }
 
+type NormalizedListType = {
+    -- If `true`, `read` and `write` must be `never`, and we're the top.
+    -- If `false`, we're `{ read read, write write }`.
+    -- TODO: `read` and `write` being `nil` is equivalent to them being `never`, to prevent
+    -- a recursion in `normalizedNever()`.
+    read cofinite: boolean,
+    read read: NormalizedType?,
+    read write: NormalizedType?,
+}
+
 type NormalizedFunctionComponentType = {
     read generics: { read Type? },
     read parameters: { read NormalizedType? },
@@ -152,8 +163,7 @@ export type NormalizedType = {
     read booleans: NormalizedBooleanType,
     read numbers:  boolean,
     read strings:  NormalizedStringType,
-    -- If `items` is not present, we're the top.
-    read lists: { read items: NormalizedType? }?,
+    read lists: NormalizedListType,
     -- `nil` = not present.
     read functions: NormalizedFunctionType?,
     -- Union of generic/free/pending expansion types. Key is the type, value is what it is being intersected with
@@ -223,10 +233,11 @@ local function singletonType(value)
     }
 end
 
-local function listType(items: Type)
+local function listType(read: Type, write: Type)
     return makeType{
         Kind = "List",
-        Items = items,
+        Read = read,
+        Write = write,
     }
 end
 
@@ -341,7 +352,8 @@ local function cleanBounds(ty: Type): Type
         ty.UpperBound = actualUpperBound(ty)
         ty.LowerBound = actualLowerBound(ty)
     elseif ty.Kind == "List" then
-        cleanBounds(ty.Items)
+        cleanBounds(ty.Read)
+        cleanBounds(ty.Write)
     end
 
     return ty
@@ -395,6 +407,7 @@ local function normalizedNever(): NormalizedType
         booleans = { hasTrue = false, hasFalse = false },
         numbers = false,
         strings = { cofinite = false, singletons = {} },
+        lists = { cofinite = false },
         functions = nil,
     }
 end
@@ -407,7 +420,7 @@ local function normalizedUnknown(): NormalizedType
         booleans = { hasTrue = true, hasFalse = true },
         numbers = true,
         strings = { cofinite = true, singletons = {} },
-        lists = {},
+        lists = { cofinite = true },
         functions = {},
     }
 end
@@ -449,7 +462,7 @@ local function isUnknown(n: NormalizedType)
         and isBooleanTop(n.booleans)
         and n.numbers
         and isStringTop(n.strings)
-        and (n.lists and not n.lists.items)
+        and (n.lists.cofinite)
         and (n.functions and not n.functions.components)
     )
 end
@@ -458,7 +471,7 @@ end
 -- The "pending" types (generics, type function instances, and free types), however, have no theoretical negation.
 local function hasNonNegatables(n: NormalizedType): boolean
     return not not (
-        (n.lists and n.lists.items)
+        (n.lists.cofinite and ((n.lists.read and not isNever(n.lists.read)) or (n.lists.write and not isNever(n.lists.write))))
         or (n.functions and n.functions.components)
         -- TODO luau cast.
         or (n.pending and next(n.pending :: any) ~= nil)
@@ -482,7 +495,7 @@ local function negate(n: NormalizedType): NormalizedType
         booleans = { hasTrue = not n.booleans.hasTrue, hasFalse = not n.booleans.hasFalse },
         numbers = not n.numbers,
         strings = strings,
-        lists = if n.lists then nil else {},
+        lists = { cofinite = not n.lists.cofinite },
         functions = if n.functions then nil else {},
     }
 end
@@ -558,27 +571,14 @@ local function union(a: NormalizedType, b: NormalizedType): NormalizedType
 
     local lists = nil
 
-    if a.lists and b.lists then
-        local aItems = a.lists.items
-        local bItems = b.lists.items
-
-        if aItems and bItems then
-            local result = awn.isExactly(aItems, bItems)
-
-            if result.holds then
-                lists = { items = aItems }
-            else
-                -- Reading from it would be a union, writing to it would be an intersection.
-                -- This is not representible currently.
-                lists = { items = normalizedNever() }
-            end
-        else
-            -- Top.
-            lists = {}
-        end
+    if a.lists.cofinite or b.lists.cofinite then
+        lists = { cofinite = true }
     else
-        -- One is `never`.
-        lists = a.lists or b.lists
+        lists = {
+            cofinite = false,
+            read = union(a.lists.read or normalizedNever(), b.lists.read or normalizedNever()),
+            write = awn.intersect(a.lists.write or normalizedNever(), b.lists.write or normalizedNever()),
+        }
     end
 
     local functions = nil
@@ -757,23 +757,14 @@ local function intersect(a: NormalizedType, b: NormalizedType, inside: { [Type]:
 
     local lists = nil
 
-    if a.lists and b.lists then
-        local aItems = a.lists.items
-        local bItems = b.lists.items
-
-        if aItems and bItems then
-            local result = awn.isExactly(aItems, bItems)
-
-            if result.holds then
-                lists = { items = aItems }
-            else
-                -- Reading from it would be an intersection, writing to it would be an union (I think).
-                -- This is not representible currently.
-                lists = { items = normalizedNever() }
-            end
-        else
-            lists = { items = aItems or bItems }
-        end
+    if a.lists.cofinite or b.lists.cofinite then
+        lists = if a.lists.cofinite then b.lists else a.lists
+    else
+        lists = {
+            cofinite = false,
+            read = awn.intersect(a.lists.read or normalizedNever(), b.lists.read or normalizedNever()),
+            write = union(a.lists.write or normalizedNever(), b.lists.write or normalizedNever()),
+        }
     end
 
     local functions = nil
@@ -880,13 +871,14 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
     end
     inside[ty] = true
 
+    -- Initial state is `never`.
     local errors = false
     local units = false
     local nils = false
     local booleans = { hasTrue = false, hasFalse = false }
     local numbers = false
     local strings = { cofinite = false, singletons = {} }
-    local lists = nil
+    local lists = { cofinite = false }
     local functions = nil
     local pending: { [Type]: NormalizedType }? = nil
 
@@ -899,7 +891,7 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
         booleans.hasFalse = true
         numbers = true
         strings.cofinite = true
-        lists = {}
+        lists = { cofinite = true }
         functions = {}
     elseif ty.Kind == "never" then
         -- Default state.
@@ -921,7 +913,7 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
         elseif ty.Primitive == "string" then
             strings.cofinite = true
         elseif ty.Primitive == "list" then
-            lists = {}
+            lists = { cofinite = true }
         elseif ty.Primitive == "function" then
             functions = {}
         else
@@ -940,7 +932,8 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
             error(`Invalid singleton kind '{ typeof(ty.Value) }'.`)
         end
     elseif ty.Kind == "List" then
-        lists = { items = normalize_(ty.Items, inside) }
+        lists = { cofinite = false, read = normalize_(ty.Read, inside), write = normalize_(ty.Write, inside) }
+
     elseif ty.Kind == "Function" then
         local params = table.create<<NormalizedType>>(#ty.Parameters)
 
@@ -1273,6 +1266,28 @@ local function normalizedFunctionComponentToFunctionType(nfc: NormalizedFunction
     )
 end
 
+local function isListSubtypeOf(a: NormalizedListType, b: NormalizedListType): SubtypingResult
+    local r1 = awn.isSubtypeOf(a.read or normalizedNever(), b.read or normalizedNever())
+    if not r1.holds then
+        return r1
+    end
+
+    local r2 = awn.isSupertypeOf(a.write or normalizedNever(), b.write or normalizedNever())
+    if not r2.holds then
+        return r2
+    end
+
+    local changes: { RequiredBoundsChange } = {}
+    table.move(r1.requiredBoundsChanges, 1, #r1.requiredBoundsChanges, 1, changes)
+    table.move(r2.requiredBoundsChanges, 1, #r2.requiredBoundsChanges, #changes, changes)
+
+    return {
+        holds = true,
+        errorSurpressed = r1.errorSurpressed or r2.errorSurpressed,
+        requiredBoundsChanges = changes,
+    }
+end
+
 function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctionType): SubtypingResult
     -- `((A) -> B) & ((C) -> D) & ... <: function`
     if not b.components then
@@ -1566,24 +1581,23 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
 
     local requiredChanges = {}
 
-    if a.lists and not b.lists then
-        return subtypeFailure(surpressed, `Unexpected list.`)
     -- `list </: { T }
-    elseif a.lists and not a.lists.items and b.lists and b.lists.items then
-        return subtypeFailure(surpressed, `'list' top type is not a subtype of any '\{ T }' type.`)
-    elseif a.lists and a.lists.items and b.lists and b.lists.items then
-        -- Check invariantly.
-        -- `T <: U && U <: T` is equivalent to `T == U`.
-        local aItems = a.lists.items
-        local bItems = b.lists.items
-
-        local result = awn.isExactly(aItems, bItems)
-
-        if not result.holds then
-            return result
+    if a.lists.cofinite and not b.lists.cofinite then
+        return subtypeFailure(surpressed, "Unexpected `list`.")
+    elseif not a.strings.cofinite and b.strings.cofinite then
+        if isListSubtypeOf(a.lists, b.lists) then
+            return subtypeFailure(surpressed, "List was excluded.")
         end
 
-        requiredChanges = result.requiredBoundsChanges
+    elseif a.lists.cofinite and b.lists.cofinite then
+        if not isListSubtypeOf(b.lists, a.lists) then
+            return subtypeFailure(surpressed, "Incorrect list negation.")
+        end
+
+    elseif not a.lists.cofinite and not b.lists.cofinite then
+        if not isListSubtypeOf(a.lists, b.lists) then
+            return subtypeFailure(surpressed, "Incompatible list type.")
+        end
     end
 
     if a.functions and not b.functions then
@@ -1760,7 +1774,21 @@ local function typeToString_(ty: Type, state: ToStringState): string
             str = ty.Primitive
         end
     elseif ty.Kind == "List" then
-        str = `\{ { typeToString_(ty.Items, state) } }`
+        local readNorm = normalize(ty.Read)
+        local writeNorm = normalize(ty.Write)
+        local r = isExactly(readNorm, writeNorm)
+
+        if r.holds and #r.requiredBoundsChanges == 0 then
+            str = `\{ { typeToString_(ty.Read, state) } }`
+        else
+            if isNever(readNorm) then
+                str = `\{ write { typeToString_(ty.Write, state) } }`
+            elseif isNever(writeNorm) then
+                str = `\{ read { typeToString_(ty.Read, state) } }`
+            else
+                str = `\{ read { typeToString_(ty.Read, state) }, write { typeToString_(ty.Write, state) } }`
+            end
+        end
     elseif ty.Kind == "Singleton" then
         if typeof(ty.Value) == "string" then
             str = `"{ ty.Value }"`
@@ -2021,12 +2049,13 @@ local function normalizationToType(n: NormalizedType): Type
             end
         end
 
-        if n.lists then
-            if n.lists.items then
-                table.insert(t, listType(normalizationToType(n.lists.items)))
-            else
-                table.insert(t, topListType)
-            end
+        if n.lists.cofinite then
+            table.insert(t, topListType)
+        else
+            table.insert(t, listType(
+                normalizationToType(n.lists.read or normalizedNever()),
+                normalizationToType(n.lists.write or normalizedNever())
+            ))
         end
 
         if n.functions then
@@ -2210,8 +2239,10 @@ local function substituteAllIn_(ty: Type, state: SubstitutionState): Type
         or ty.Kind == "Primitive" or ty.Kind == "Singleton" or ty.Kind == "Generic" or ty.Kind == "Free"
     then
         replacement = ty
+
     elseif ty.Kind == "List" then
-        replacement = listType(substituteAllIn_(ty.Items, state))
+        replacement = listType(substituteAllIn_(ty.Read, state), substituteAllIn_(ty.Write, state))
+
     elseif ty.Kind == "Function" then
         local params = table.create<<Type>>(#ty.Parameters)
 
@@ -2422,14 +2453,15 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
         end
 
     elseif ty.Kind == "List" then
-        gatherFreeTypeSubstitutions_(state, ty.Items, "list items of " .. name)
+        gatherFreeTypeSubstitutions_(state, ty.Read, "readable list items of " .. name)
+        gatherFreeTypeSubstitutions_(state, ty.Write, "writable list items of " .. name)
 
-        local prevPolarity = state.polarity
-        state.polarity = "Positive"
+        state.polarity = invert(state.polarity)
 
-        gatherFreeTypeSubstitutions_(state, ty.Items, "list items of " .. name)
+        gatherFreeTypeSubstitutions_(state, ty.Read, "readable list items of " .. name)
+        gatherFreeTypeSubstitutions_(state, ty.Write, "writable list items of " .. name)
 
-        state.polarity = prevPolarity
+        state.polarity = invert(state.polarity)
 
     elseif ty.Kind == "Function" then
         state.polarity = invert(state.polarity)
@@ -2662,7 +2694,10 @@ local function typeAnnotationToType_(span: caw.Span, annotation: caw.TypeAnnotat
             return errorReport(`Unknown type '{ annotation.Reference }'.`, span)
         end
     elseif annotation.Kind == "List" then
-        return listType(typeAnnotationToType_(span, annotation.Items))
+        return listType(
+            if annotation.Read then typeAnnotationToType_(span, annotation.Read) else neverType,
+            if annotation.Write then typeAnnotationToType_(span, annotation.Write) else neverType
+        )
 
     elseif annotation.Kind == "Singleton" then
         return singletonType(annotation.Value)
@@ -2795,37 +2830,39 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         return errorReport(`Invalid reference '{ name }'.`, expr.span)
 
     elseif expr.Type == "List" then
-        local itemsTy = if expected and expected.Kind == "List" and expected.Items.Kind ~= "Generic" then expected.Items else interiorFreeType(state)
+        local itemsTy = if expected and expected.Kind == "List" and expected.Read.Kind ~= "Generic" then expected.Read else interiorFreeType(state)
 
         for _, item in expr.List do
             local currentItemTy = infer(state, item, itemsTy)
             constrainSubtype(state, item.span, currentItemTy, itemsTy)
         end
 
-        return listType(itemsTy)
+        return listType(itemsTy, itemsTy)
 
     elseif expr.Type == "ReadIndex" then
         local itemsTy = expected or interiorFreeType(state)
+        local neededListType = listType(itemsTy, neverType)
 
-        local listTy = infer(state, expr.List, listType(itemsTy))
+        local listTy = infer(state, expr.List, neededListType)
         local indexTy = infer(state, expr.Index, numberType)
 
         -- This can end up as `{ 'a } <: { T }`. The subtype constraint, in that case, can fail on `'a` and not `{ 'a }`
         -- (if there are incompatible bounds), so we use the whole expression's span instead of the list's span for error reporting.
-        constrainSubtype(state, expr.span, listTy, listType(itemsTy))
+        constrainSubtype(state, expr.span, listTy, neededListType)
         constrainSubtype(state, expr.Index.span, indexTy, numberType)
 
         return itemsTy
 
     elseif expr.Type == "WriteIndex" then
         local itemsTy = expected or interiorFreeType(state)
+        local neededListType = listType(unknownType, itemsTy)
 
-        local listTy = infer(state, expr.List, listType(itemsTy))
+        local listTy = infer(state, expr.List, neededListType)
         local indexTy = infer(state, expr.Index, numberType)
 
         -- This can end up as `{ 'a } <: { T }`. The subtype constraint, in that case, can fail on `'a` and not `{ 'a }`
         -- (if there are incompatible bounds), so we use the whole expression's span instead of the list's span for error reporting.
-        constrainSubtype(state, expr.span, listTy, listType(itemsTy))
+        constrainSubtype(state, expr.span, listTy, neededListType)
         constrainSubtype(state, expr.Index.span, indexTy, numberType)
 
         local valueTy = infer(state, expr.Value, itemsTy)
@@ -3390,26 +3427,26 @@ local function reportMismatch(a: Type, na: NormalizedType, b: Type, nb: Normaliz
     errorReport(err, span)
 end
 
-type Ok = { read State: "Ok", read Value: Type }
-type Stuck = { read State: "Stuck" }
-type Fail = { read State: "Failed", read Error: string }
+type Ok = { read kind: "Ok", read result: Type }
+type Stuck = { read kind: "Stuck" }
+type Fail = { read kind: "Failed", read error: string }
 type ReductionResult = Ok | Stuck | Fail
 
-local function ok(value: Type): Ok
+local function ok(result: Type): Ok
     return {
-        State = "Ok",
-        Value = value
+        kind = "Ok",
+        result = result,
     }
 end
 
 local function stuck(): Stuck
-    return { State = "Stuck" }
+    return { kind = "Stuck" }
 end
 
 local function fail(error: string): Fail
     return {
-        State = "Failed",
-        Error = error
+        kind = "Failed",
+        error = error,
     }
 end
 
@@ -3463,10 +3500,10 @@ local function items_TypeFunction(arguments: { read Type }): ReductionResult
         return fail(`Expected list type, got '{ typeToString(arguments[1]) }'.`)
     end
 
-    if norm.lists and norm.lists.items then
-        return ok(normalizationToType(norm.lists.items))
+    if norm.lists.cofinite then
+        return ok(unknownType)
     else
-        return ok(neverType)
+        return ok(normalizationToType(norm.lists.read or normalizedNever()))
     end
 end
 
@@ -3522,16 +3559,16 @@ local function reduceTypeFunctions(ty: Type): Type
 
             local result = typeFunction.tryReduce(arguments)
 
-            if result.State == "Ok" then
-                log(`Reduction succeeded: { typeToString(ty) } => { typeToString(result.Value) }`)
-                inited = result.Value
-            elseif result.State == "Stuck" then
+            if result.kind == "Ok" then
+                log(`Reduction succeeded: { typeToString(ty) } => { typeToString(result.result) }`)
+                inited = result.result
+            elseif result.kind == "Stuck" then
                 log(`Type function stuck on reduction: '{ typeToString(ty) }'`)
                 inited = ty
-            elseif result.State == "Failed" then
-                inited = errorReport(result.Error, missingSpan)
+            elseif result.kind == "Failed" then
+                inited = errorReport(result.error, missingSpan)
             else
-                unreachable(result.State)
+                unreachable(result.kind)
             end
         elseif aliasing then
             local generics = typeEnvGenericParameters[aliasing]
@@ -3577,7 +3614,8 @@ local function reduceTypeFunctions(ty: Type): Type
         inited = intersectionType(components)
 
     elseif ty.Kind == "List" then
-        inited = listType(reduceTypeFunctions(ty.Items))
+        inited = listType(reduceTypeFunctions(ty.Read), reduceTypeFunctions(ty.Write))
+
     elseif ty.Kind == "Function" then
         local params = table.create<<Type>>(#ty.Parameters)
 

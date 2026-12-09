@@ -1868,6 +1868,10 @@ local function typeToString_(ty: Type, state: ToStringState): string
         str ..= `({ table.concat(params, ", ") }) -> `
         str ..= if ty.Returns then typeToString_(ty.Returns, state) else "()"
 
+        if state.wantParens then
+            str = `({ str })`
+        end
+
     elseif ty.Kind == "PendingExpansion" then
         local arguments = table.create<<string>>(#ty.Arguments)
 

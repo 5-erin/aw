@@ -144,7 +144,7 @@ end)
 test("error infer() ReadIndex bounds", function()
     requireError(
         check("let x = { true } let y: number = x[1]"),
-        "Type error: Expected this to be 'number', but got 'true | number'."
+        "Type error: Expected this to be 'number', but got 'true'."
     )
 end)
 

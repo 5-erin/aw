@@ -776,10 +776,28 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
                 consumeAccessToken()
                 readTy = parseTypeAnnotation(state)
 
+                local maybeComma, consumeComma = peekNextToken(state)
+                if maybeComma.Type == "Comma" then
+                    consumeComma()
+                    local write = nextToken(state)
+
+                    if write.Type ~= "Identifier" or write.Identifier ~= "write" then
+                        state.Report(`Expected 'write' after comma following the list's read type, got { tokenToString(write) }.`, write)
+                    end
+
+                    writeTy = parseTypeAnnotation(state)
+                end
+
             elseif maybeAccessToken.Identifier == "write" then
                 hadAccessToken = true
                 consumeAccessToken()
                 writeTy = parseTypeAnnotation(state)
+
+                local maybeComma, consumeComma = peekNextToken(state)
+                if maybeComma.Type == "Comma" then
+                    consumeComma()
+                    state.Report(`Unexpected ','. If you want to have different read and write types, then please have the read type before the write type.`, maybeComma)
+                end
             end
         end
 

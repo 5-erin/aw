@@ -1337,7 +1337,7 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
             local failed = {}
 
             for ica, ca in a.components do
-                local signature = normalizedFunctionComponentToString(ca)
+                local signature = if #a.components > 1 then `'{ normalizedFunctionComponentToString(ca) }'` else "It"
 
                 if #ca.parameters ~= #cb.parameters and isNever(ca.variadic) then
                     table.insert(failed, `'{ signature }' has a differing number of parameters.`)
@@ -1346,7 +1346,7 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
 
                 local paramsMatched = true
                 local instantiate = #ca.generics > 0
-                local nonInstantiated = signature
+                local nonInstantiated = normalizedFunctionComponentToString(ca)
                 local instantiationFailed = false
 
                 if instantiate then
@@ -1364,7 +1364,7 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
                         if gen then
                             table.insert(
                                 failed,
-                                `'{ awn.typeToString(gen) }' would have to be a subtype of '{ awn.typeToString(bound.upper) }'`
+                                `'{ awn.typeToString(gen) }' would have to be '{ awn.typeToString(bound.upper) }'`
                                     .. ` while being called with '{ awn.typeToString(bound.lower) }'.`
                             )
                         else
@@ -1382,7 +1382,7 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
                     assert(instantiatedNorm.functions and instantiatedNorm.functions.components and #instantiatedNorm.functions.components > 0)
 
                     ca = assert(instantiatedNorm.functions.components[1])
-                    signature = normalizedFunctionComponentToString(ca)
+                    signature = `'{ normalizedFunctionComponentToString(ca) }' (instantiation of '{ nonInstantiated }')`
                 end
 
                 if instantiationFailed then
@@ -1400,8 +1400,7 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
                         local paramStr = normalizationToString(assert(cb.parameters[i]))
                         table.insert(
                             failed,
-                            `'{ signature }'{ if instantiate then " (instantiation of '" .. nonInstantiated .. "')" else "" }`
-                                .. ` does not accept parameter #{ i } '{ paramStr }': { paramResult.failedPath }`
+                            `{ signature } does not accept parameter #{ i } '{ paramStr }': { paramResult.failedPath }`
                         )
 
                         paramsMatched = false
@@ -1418,8 +1417,7 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
                         local paramStr = normalizationToString(cb.variadic)
                         table.insert(
                             failed,
-                            `'{ signature }'{ if instantiate then " (instantiation of '" .. nonInstantiated .. "')" else "" }`
-                                .. ` does not accept variadics '...{ paramStr }': { variadicResult.failedPath }`
+                            `{ signature } does not accept variadics '...{ paramStr }': { variadicResult.failedPath }`
                         )
 
                         paramsMatched = false
@@ -1439,7 +1437,7 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
                     else
                         table.insert(
                             failed,
-                            `'{ signature }'{ if instantiate then " (instantiation of '" .. nonInstantiated .. "')" else "" } does not return '{ normalizationToString(cb.returns) }'.`
+                            `{ signature } does not return '{ normalizationToString(cb.returns) }'.`
                         )
                         continue
                     end
@@ -2443,19 +2441,21 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
             else
                 local normLower = normalize(lower)
 
-                if opts.alwaysConcretize and isNever(normLower) and not normLower.errors then
+                if isNever(normLower) and not normLower.errors then
                     --[[
                     local nameCorrected = string.upper(string.sub(name, 1, 1)) .. string.sub(name, 2, #name)
                     errorReport(
                         `{ nameCorrected } does not depend on any arguments and cannot be inferred from the call site.`,
                         if opts.expression then opts.expression.span else missingSpan
                     )
-
-                    replacement = errorType
                     ]]--
 
                     -- TODO SPECIAL CASE.
-                    replacement = unknownType
+                    if opts.alwaysConcretize then
+                        replacement = unknownType
+                    else
+                        replacement = errorType
+                    end
                 else
                     replacement = lower
                 end
@@ -3006,7 +3006,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         end
 
         if expr.Function.Variadic.Present then
-            variadic = freeType()
+            variadic = interiorFreeType(state)
             table.insert(freeTypes, variadic)
         else
             variadic = neverType
@@ -3021,7 +3021,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
                 returns = expected.Returns
             end
         else
-            returns = freeType()
+            returns = interiorFreeType(state)
             table.insert(freeTypes, returns)
         end
 
@@ -3145,184 +3145,11 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             end
         end
 
-        local callsiteTy = functionType({}, arguments, variadic, expected or interiorFreeType(state))
+        local retTy = expected or interiorFreeType(state)
+        local callsiteTy = functionType({}, arguments, variadic, retTy)
+        constrainSubtype(state, expr.span, fnTy, callsiteTy)
 
-        log(`{ expr.span.start.line }:{ expr.span.start.column }: Instantiating '{ typeToString(fnTy) }' with '{ typeToString(callsiteTy) }'`)
-
-        local instantiation = instantiateGenericsAtCallsite(fnTy, callsiteTy, true, expr)
-        fnTy = instantiation.result
-
-        for free, _ in instantiation.freeTypeToGeneric do
-            table.insert(currentFunction.freeTypes, free)
-        end
-
-        if #instantiation.erroneous > 0 then
-            for _, free in instantiation.erroneous do
-                local gen = instantiation.freeTypeToGeneric[free]
-                assert(free.Kind == "Free")
-
-                local target = if gen then `'{ awn.typeToString(gen) }'` else "Argument"
-                errorReport(
-                    `{ target } was expected to be '{ awn.typeToString(free.UpperBound) }' when returning, but was called in a way that it would be '{ awn.typeToString(free.LowerBound) }'.`,
-                    expr.span
-                )
-            end
-
-            return errorType
-        end
-
-        local normFn = if fnTy.Kind == "Free" then normalize(fnTy.UpperBound) else normalize(fnTy)
-
-        if not normFn.functions or not isSubtypeOf(normFn, normalize(topFunctionType)).holds then
-            if normFn.errors then
-                return errorType
-            else
-                return errorReport(`'{ normalizationToString(normFn) }' is not callable.`, expr.span)
-            end
-        end
-
-        assert(normFn.functions)
-
-        if not normFn.functions.components then
-            return errorReport(`The top 'function' type is not safe to call.`, expr.span)
-        end
-
-        local failed: { caw.Diagnostic } = {}
-
-        for _, component in normFn.functions.components do
-            if (#component.parameters > #arguments) or (#arguments > #component.parameters and isNever(component.variadic)) then
-                table.insert(failed, {
-                    message = `'{ normalizedFunctionComponentToString(component) }' expects { #component.parameters } argument(s).`,
-                    span = expr.span,
-                })
-                continue
-            end
-
-            local boundsChanges = {}
-            local allOk = true
-
-            for i, param in component.parameters do
-                local result = isSubtypeOf(normalize(arguments[i]), param)
-
-                if result.holds then
-                    table.insert(boundsChanges, result.requiredBoundsChanges)
-                else
-                    if not result.errorSurpressed then
-                        table.insert(failed, {
-                            message = `'{ normalizedFunctionComponentToString(component) }' expects argument { i } to be '{ normalizationToString(param) }': { result.failedPath }`,
-                            span = expr.Call.Arguments[i].span,
-                        })
-                    end
-
-                    allOk = false
-                end
-            end
-
-            for i = #component.parameters + 1, #arguments do
-                local result = isSubtypeOf(normalize(arguments[i]), component.variadic)
-
-                if result.holds then
-                    table.insert(boundsChanges, result.requiredBoundsChanges)
-                else
-                    local signature = normalizedFunctionComponentToString(component)
-                    local wanted = normalizationToString(component.variadic)
-                    local got = typeToString(arguments[i])
-                    table.insert(failed, {
-                        message = `'{ signature }' expects argument { i } to be '{ wanted }', but got '{ got }'.`,
-                        span = expr.Call.Arguments[i].span,
-                    })
-                    allOk = false
-                end
-            end
-
-            if allOk then
-                for _, changes in boundsChanges do
-                    applyBoundsChanges(changes)
-                end
-
-                local returns = normalizationToType(component.returns)
-
-                if returns.Kind == "Unit" and expected then
-                    return errorReport(`Function returns no value.`, expr.span)
-                else
-                    return returns
-                end
-            end
-        end
-
-        if #normFn.functions.components == 1 then
-            local failure = failed[1]
-            if failure then
-                errorReport(failure.message, failure.span)
-            end
-
-            local returnsNorm = assert(normFn.functions.components[1]).returns
-            local returns = normalizationToType(returnsNorm)
-
-            if returns.Kind == "Unit" and expected then
-                return errorReport(`Function returns no value.`, expr.span)
-            else
-                return returns
-            end
-        end
-
-        local function overloadResolutionFailed(normError)
-            if #failed > 0 then
-                local str = "Failed to resolve overload:"
-
-                for _, f in failed do
-                    str ..= `\n* { f.message }\n`
-
-                    caw.renderCodeSnippet(state.source, f, function(s)
-                        str ..= s .. "\n"
-                    end)
-                end
-
-                return errorReport(str, expr.span)
-            else
-                return errorReport(normError, expr.span)
-            end
-        end
-
-        if #arguments ~= 1 then
-            return overloadResolutionFailed("Internal error: Overload resolution failed but no errors were propagated.")
-        end
-
-        local normArgs = table.create<<NormalizedType>>(#arguments)
-
-        for i, a in arguments do
-            normArgs[i] = normalize(a)
-        end
-
-        local singles = decomposeToSingletons(normArgs[1])
-
-        if singles then
-            local ret = normalizedNever()
-            local anySucceeded = false
-
-            for _, single in singles do
-                local thisRet = intersectApplicableReturns(normFn.functions.components, single)
-
-                if thisRet then
-                    ret = union(ret, thisRet)
-                    anySucceeded = true
-                end
-            end
-
-            if not anySucceeded then
-                local argStrings = table.create<<string>>(#arguments)
-
-                for i, a in arguments do
-                    argStrings[i] = typeToString(a)
-                end
-
-                return overloadResolutionFailed(`No overload of '{ typeToString(fnTy) }' accepts arguments '({ table.concat(argStrings, ", ") })'.`, expr.span)
-            end
-
-            return normalizationToType(ret)
-        else
-            return overloadResolutionFailed(`Cannot resolve overload for non-composite argument '{ normalizationToString(normArgs[1]) }'.`, expr.span)
-        end
+        return retTy
 
     elseif expr.Type == "IfCondition" then -- TODO luau cast?
         local parentScope = state.currentScope
@@ -3421,15 +3248,15 @@ local function reportMismatch(a: Type, na: NormalizedType, b: Type, nb: Normaliz
         err ..= `(aka '{ nas }') `
     end
 
-    err ..= "is not a subtype of "
+    err ..= "is not "
 
     --[[
     if result.Variance == "Covariant" then
-        err ..= "a subtype of "
+        err ..= "is not "
     elseif result.Variance == "Contravariant" then
-        err ..= "a supertype of "
+        err ..= "does not accept "
     else
-        err ..= "exactly "
+        err ..= "is not exactly "
     end
     ]]--
 

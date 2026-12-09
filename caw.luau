@@ -777,7 +777,7 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
                 readTy = parseTypeAnnotation(state)
 
                 local maybeComma, consumeComma = peekNextToken(state)
-                if maybeComma.Type == "Comma" then
+                if maybeComma.Type == "," then
                     consumeComma()
                     local write = nextToken(state)
 
@@ -794,9 +794,15 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
                 writeTy = parseTypeAnnotation(state)
 
                 local maybeComma, consumeComma = peekNextToken(state)
-                if maybeComma.Type == "Comma" then
+                if maybeComma.Type == "," then
                     consumeComma()
                     state.Report(`Unexpected ','. If you want to have different read and write types, then please have the read type before the write type.`, maybeComma)
+
+                    -- Assuming it's `{ write T, read U }`...
+                    -- Eat the `read`.
+                    nextToken(state)
+                    -- Eat the `U`.
+                    parseTypeAnnotation(state)
                 end
             end
         end

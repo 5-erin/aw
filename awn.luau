@@ -604,10 +604,10 @@ local function union(a: NormalizedType, b: NormalizedType): NormalizedType
                     local af = { components = { component } }
 
                     -- If `A <: B`, then `A | B = B`.
-                    if awn.isFunctionSubtypeOf(bf, af).holds then
+                    if awn.isFunctionSubtypeOf(bf, af, b, a).holds then
                         redundant = true
                         break
-                    elseif awn.isFunctionSubtypeOf(af, bf).holds then
+                    elseif awn.isFunctionSubtypeOf(af, bf, a, b).holds then
                         components[i] = bComponent
                         redundant = true
                         break
@@ -791,11 +791,11 @@ local function intersect(a: NormalizedType, b: NormalizedType, inside: { [Type]:
                     local af = { components = { component } }
 
                     -- If `A <: B`, then `A & B = A`.
-                    if awn.isFunctionSubtypeOf(bf, af).holds then
+                    if awn.isFunctionSubtypeOf(bf, af, b, a).holds then
                         components[i] = bComponent
                         redundant = true
                         break
-                    elseif awn.isFunctionSubtypeOf(af, bf).holds then
+                    elseif awn.isFunctionSubtypeOf(af, bf, a, b).holds then
                         redundant = true
                         break
                     end
@@ -1022,19 +1022,25 @@ type RequiredBoundsChange =
 
 type SubtypingVariance = "Covariant" | "Contravariant" | "Invariant"
 
-type SubtypingResult =
-    | {
-        read holds: true,
-        read errorSurpressed: nil,
-        read failedPath: nil,
-        -- Changes to free type bounds we need to make so that the relation holds.
-        read requiredBoundsChanges: { read RequiredBoundsChange },
-      }
-    | {
-        read holds: false,
-        read errorSurpressed: boolean,
-        read failedPath: string,
-      }
+type SubtypeSuccess = {
+    read holds: true,
+    read surpressed: nil,
+    read failedPath: nil,
+    -- Changes to free type bounds we need to make so that the relation holds.
+    read requiredBoundsChanges: { read RequiredBoundsChange },
+}
+
+type SubtypeFailure = {
+    read holds: false,
+    read surpressed: boolean,
+
+    read a: NormalizedType,
+    read b: NormalizedType,
+    read variance: SubtypingVariance,
+    read failedPath: string,
+}
+
+type SubtypingResult = SubtypeSuccess | SubtypeFailure
 
 local function subtypeSuccess(changes: { read RequiredBoundsChange }?, variance: SubtypingVariance?): SubtypingResult
     return {
@@ -1045,12 +1051,28 @@ local function subtypeSuccess(changes: { read RequiredBoundsChange }?, variance:
 end
 
 -- TODO luau `surpressed` and `failed` being inferred as `unknown`?
-local function subtypeFailure(surpressed: boolean, failed: string, variance: SubtypingVariance?): SubtypingResult
+local function subtypeFailure(surpressed: boolean, a: NormalizedType, b: NormalizedType, failed: string, variance: SubtypingVariance?): SubtypingResult
     return {
         holds = false,
-        errorSurpressed = surpressed,
+        surpressed = surpressed,
+
+        a = a,
+        b = b,
         variance = variance or "Covariant",
         failedPath = failed
+    }
+end
+
+local function appendPath(r: SubtypingResult, with: string): SubtypingResult
+    assert(not r.holds)
+    return {
+        holds = false,
+        surpressed = r.surpressed,
+
+        a = r.a,
+        b = r.b,
+        variance = r.variance,
+        failedPath = r.failedPath .. " " .. with,
     }
 end
 
@@ -1288,12 +1310,12 @@ local function isListSubtypeOf(a: NormalizedListType, b: NormalizedListType): Su
 
     return {
         holds = true,
-        errorSurpressed = r1.errorSurpressed or r2.errorSurpressed,
+        errorSurpressed = r1.surpressed or r2.surpressed,
         requiredBoundsChanges = changes,
     }
 end
 
-function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctionType): SubtypingResult
+function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctionType, nA: NormalizedType, nB: NormalizedType): SubtypingResult
     -- `((A) -> B) & ((C) -> D) & ... <: function`
     if not b.components then
         return subtypeSuccess()
@@ -1301,7 +1323,7 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
 
     -- `function </: ((A) -> B) & ((C) -> D) & ...`
     if not a.components then
-        return subtypeFailure(false, `Unexpected 'top' function type.`)
+        return subtypeFailure(false, nA, nB, `Unexpected 'top' function type.`)
     end
 
     local requiredChanges = {}
@@ -1318,7 +1340,7 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
                 local car = intersectApplicableReturns(a.components, single)
 
                 if not car then
-                    return subtypeFailure(false, `No overload accepts '{ normalizationToString(single) }'.`)
+                    return subtypeFailure(false, nA, nB, `No overload accepts '{ normalizationToString(single) }'.`)
                 end
 
                 if cb.returns then
@@ -1328,7 +1350,7 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
                         -- TODO luau cast.
                         table.move(result.requiredBoundsChanges, 1, #result.requiredBoundsChanges, #requiredChanges + 1, requiredChanges :: any)
                     else
-                        return subtypeFailure(false, `With '{ normalizationToString(single) }': { result.failedPath }`)
+                        return subtypeFailure(false, nA, nB, `With '{ normalizationToString(single) }': { result.failedPath }`)
                     end
                 end
             end
@@ -1400,7 +1422,7 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
                         local paramStr = normalizationToString(assert(cb.parameters[i]))
                         table.insert(
                             failed,
-                            `{ signature } does not accept parameter #{ i } '{ paramStr }': { paramResult.failedPath }`
+                            `{ signature } does not accept argument #{ i } '{ paramStr }': { paramResult.failedPath }`
                         )
 
                         paramsMatched = false
@@ -1457,9 +1479,9 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
                 local signature = `({ table.concat(paramStrings, ", ") }) -> { if cb.returns then normalizationToString(cb.returns) else "()" }`
 
                 if #b.components > 1 then
-                    return subtypeFailure(false, `No compatible overload was found for #{ i } '{ signature }':\n* { table.concat(failed, "\n* ") }`)
+                    return subtypeFailure(false, nA, nB, `No compatible overload was found for #{ i } '{ signature }':\n* { table.concat(failed, "\n* ") }`)
                 else
-                    return subtypeFailure(false, `\n* { table.concat(failed, "\n* ") }`)
+                    return subtypeFailure(false, nA, nB, `\n* { table.concat(failed, "\n* ") }`)
                 end
             end
         end
@@ -1541,43 +1563,49 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
 
     local surpressed = a.errors or b.errors
 
+    local function fail(reason)
+        return subtypeFailure(surpressed, a, b, reason)
+    end
+
     if a.units and not b.units then
-        return subtypeFailure(surpressed, "Unexpected `()`.")
+        return fail("Unexpected `()`")
     end
 
     if a.nils and not b.nils then
-        return subtypeFailure(surpressed, "Unexpected `nil`.")
+        return fail("Unexpected `nil`")
     end
 
     if a.booleans.hasTrue and not b.booleans.hasTrue then
-        return subtypeFailure(surpressed, "Unexpected `true`.")
+        return fail("Unexpected `true`")
+
     elseif a.booleans.hasFalse and not b.booleans.hasFalse then
-        return subtypeFailure(surpressed, "Unexpected `false`.")
+        return fail("Unexpected `false`")
     end
 
     if a.numbers and not b.numbers then
-        return subtypeFailure(surpressed, "Unexpected `number`.")
+        return fail("Unexpected `number`")
     end
 
     -- `string </: "a" | "b" | ...`
     if a.strings.cofinite and not b.strings.cofinite then
-        return subtypeFailure(surpressed, "Unexpected `string`.")
+        return fail("Unexpected `string`")
+
     elseif not a.strings.cofinite and b.strings.cofinite then
         for s, _ in a.strings.singletons do
             if b.strings.singletons[s] then
-                return subtypeFailure(surpressed, `\`"{ s }"\` was excluded.`)
+                return fail(`\`"{ s }"\` was excluded`)
             end
         end
     elseif a.strings.cofinite and b.strings.cofinite then
         for s, _ in b.strings.singletons do
             if not a.strings.singletons[s] then
-                return subtypeFailure(surpressed, `Missing negation \`"{ s }"\``)
+                return fail(`Missing negation \`"{ s }"\``)
             end
         end
     elseif not a.strings.cofinite and not b.strings.cofinite then
         for s, _ in a.strings.singletons do
             if not b.strings.singletons[s] then
-                return subtypeFailure(surpressed, `Unexpected \`"{ s }"\``)
+                return fail(`Unexpected \`"{ s }"\``)
             end
         end
     end
@@ -1585,24 +1613,24 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
     local requiredChanges: { RequiredBoundsChange } = {}
 
     if a.lists and not b.lists then
-        return subtypeFailure(surpressed, `Unexpected list.`)
+        return fail(`Unexpected list`)
     end
 
     if a.lists then
         assert(b.lists)
         -- `list </: { T }`
         if a.lists.cofinite and not b.lists.cofinite then
-            return subtypeFailure(surpressed, "Unexpected `list`.")
+            return fail("Unexpected `list`")
         elseif not a.lists.cofinite and b.lists.cofinite then
             -- TODO.
             -- if isListSubtypeOf(a.lists, b.lists).holds then
-            --     return subtypeFailure(surpressed, "List was excluded.")
+            --     return subtypeFailure(surpressed, "List was excluded")
             -- end
 
         elseif a.lists.cofinite and b.lists.cofinite then
             local r = isListSubtypeOf(b.lists, a.lists)
             if not r.holds then
-                return subtypeFailure(surpressed, "Incorrect list negation.")
+                return appendPath(r, "in list items")
             end
 
             table.move(r.requiredBoundsChanges, 1, #r.requiredBoundsChanges, #requiredChanges + 1, requiredChanges)
@@ -1610,7 +1638,7 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
         elseif not a.lists.cofinite and not b.lists.cofinite then
             local r = isListSubtypeOf(a.lists, b.lists)
             if not r.holds then
-                return subtypeFailure(surpressed, "Incompatible list type.")
+                return appendPath(r, "in list items")
             end
 
             table.move(r.requiredBoundsChanges, 1, #r.requiredBoundsChanges, #requiredChanges + 1, requiredChanges)
@@ -1618,15 +1646,15 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
     end
 
     if a.functions and not b.functions then
-        return subtypeFailure(surpressed, "Unexpected function.")
+        return fail("Unexpected function")
     -- `function </: ((A) -> B) & ((C) -> D) & ...`
     elseif a.functions and b.functions then
-        local result = awn.isFunctionSubtypeOf(a.functions, b.functions)
+        local result = awn.isFunctionSubtypeOf(a.functions, b.functions, a, b)
 
         if result.holds then
             table.move(result.requiredBoundsChanges, 1, #result.requiredBoundsChanges, #requiredChanges + 1, requiredChanges)
         else
-            return subtypeFailure(surpressed, result.failedPath)
+            return result
         end
     end
 
@@ -1642,7 +1670,7 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
             end
 
             if not upperBoundResult.holds then
-                return subtypeFailure(surpressed, `Unexpected \`{ awn.typeToString(ty) }{ if isUnknown(upperBound) then "" else " & " .. normalizationToString(upperBound) }\`.`)
+                return fail(`Unexpected \`{ awn.typeToString(ty) }{ if isUnknown(upperBound) then "" else " & " .. normalizationToString(upperBound) }\``)
             end
         end
     end
@@ -3236,40 +3264,29 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
     end
 end
 
-local function reportMismatch(a: Type, na: NormalizedType, b: Type, nb: NormalizedType, span: caw.Span, result: SubtypingResult)
+local function reportMismatch(result: SubtypeFailure, span: caw.Span)
     local err = `Type error: `
 
-    local as = typeToString(a)
-    local nas = normalizationToString(na)
+    local as = normalizationToString(result.a)
 
     err ..= `'{ as }' `
 
-    if nas ~= as then
-        err ..= `(aka '{ nas }') `
-    end
-
-    err ..= "is not "
-
-    --[[
-    if result.Variance == "Covariant" then
+    if result.variance == "Covariant" then
         err ..= "is not "
-    elseif result.Variance == "Contravariant" then
+    elseif result.variance == "Contravariant" then
         err ..= "does not accept "
     else
         err ..= "is not exactly "
     end
-    ]]--
 
-    local bs = typeToString(b)
-    local nbs = normalizationToString(nb)
+    local bs = normalizationToString(result.b)
 
     err ..= `'{ bs }'`
-
-    if nbs ~= bs then
-        err ..= ` (aka '{ nbs }')`
-    end
-
     err ..= `. { result.failedPath }`
+
+    if string.sub(err, #err) ~= "." then
+        err ..= "."
+    end
 
     errorReport(err, span)
 end
@@ -3499,8 +3516,8 @@ function awn.check(inferred: Type, annotation: Type, span: caw.Span)
 
     local subtypeResult = isSubtypeOf(normalizedInference, normalizedAnnotation)
 
-    if not subtypeResult.holds and not subtypeResult.errorSurpressed then
-        reportMismatch(inferred, normalizedInference, annotation, normalizedAnnotation, span, subtypeResult)
+    if not subtypeResult.holds and not subtypeResult.surpressed then
+        reportMismatch(subtypeResult, span)
     end
 end
 

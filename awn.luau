@@ -171,7 +171,7 @@ export type NormalizedType = {
     read functions: NormalizedFunctionType?,
     -- Union of generic/free/pending expansion types. Key is the type, value is what it is being intersected with
     -- (by default, `unknown`.)
-    read pending: { read [Type]: NormalizedType? }?,
+    read pending: { read [Type]: NormalizedType? },
 }
 
 local function unreachable(x: never)
@@ -427,6 +427,7 @@ local function normalizedUnknown(): NormalizedType
         strings = { cofinite = true, singletons = {} },
         lists = { cofinite = true, items = {} },
         functions = {},
+        pending = {},
     }
 end
 
@@ -448,15 +449,23 @@ local function isStringTop(s: NormalizedStringType)
     return s.cofinite and next(s.singletons :: any) == nil
 end
 
+local function isListNever(l: NormalizedListType)
+    return not l.cofinite and #l.items == 0
+end
+
+local function isListTop(l: NormalizedListType)
+    return l.cofinite and #l.items == 0
+end
+
 local function isNever(n: NormalizedType)
     return not n.units
         and not n.nils
         and isBooleanNever(n.booleans)
         and not n.numbers
         and isStringNever(n.strings)
-        and (not n.lists.cofinite and #n.lists.items == 0)
+        and isListNever(n.lists)
         and not n.functions
-        and (not n.pending or next(n.pending) == nil)
+        and next(n.pending :: any) == nil
 end
 
 local function isUnknown(n: NormalizedType)
@@ -467,7 +476,7 @@ local function isUnknown(n: NormalizedType)
         and isBooleanTop(n.booleans)
         and n.numbers
         and isStringTop(n.strings)
-        and (n.lists.cofinite and #n.lists.items == 0)
+        and isListTop(n.lists)
         and (n.functions and not n.functions.components)
     )
 end
@@ -476,10 +485,10 @@ end
 -- The "pending" types (generics, type function instances, and free types), however, have no theoretical negation.
 local function hasNonNegatables(n: NormalizedType): boolean
     return not not (
-        (not n.lists.cofinite and #n.lists.items > 0)
+        #n.lists.items > 0
         or (n.functions and n.functions.components)
         -- TODO luau cast.
-        or (n.pending and next(n.pending :: any) ~= nil)
+        or (next(n.pending :: any) ~= nil)
     )
 end
 
@@ -502,6 +511,7 @@ local function negate(n: NormalizedType): NormalizedType
         strings = strings,
         lists = { cofinite = not n.lists.cofinite, items = {} },
         functions = if n.functions then nil else {},
+        pending = {},
     }
 end
 
@@ -662,45 +672,31 @@ local function union(a: NormalizedType, b: NormalizedType): NormalizedType
         functions = a.functions or b.functions
     end
 
-    local pending = nil
+    local pending: { [Type]: NormalizedType } = {}
 
-    if a.pending and b.pending then
-        local nowPending: { [Type]: NormalizedType } = {}
+    for ty, intersect in a.pending do
+        local otherIntersect = b.pending[ty]
 
-        for ty, intersect in a.pending do
-            local otherIntersect = b.pending[ty]
+        if otherIntersect then
+            -- `(T & string) | (T & nil)`
+            -- ... sub `T = string?` ...
+            -- `(string? & string) | (string? & nil)`
+            -- a.k.a. `(string) | (nil)` a.k.a. `string?`
+            -- a.k.a. `string? & string?`
 
-            if otherIntersect then
-                -- `(T & string) | (T & nil)`
-                -- ... sub `T = string?` ...
-                -- `(string? & string) | (string? & nil)`
-                -- a.k.a. `(string) | (nil)` a.k.a. `string?`
-                -- a.k.a. `string? & string?`
+            -- Union the intersectors.
+            pending[ty] = union(intersect, otherIntersect)
+        else
+            pending[ty] = intersect
+        end
+    end
 
-                -- Union the intersectors.
-                nowPending[ty] = union(intersect, otherIntersect)
-            else
-                nowPending[ty] = intersect
-            end
+    for ty, intersect in b.pending do
+        if pending[ty] then
+            continue
         end
 
-        for ty, intersect in b.pending do
-            if nowPending[ty] then
-                continue
-            end
-
-            nowPending[ty] = intersect
-        end
-
-        for ty, intersect in nowPending do
-            if ty.Kind == "Free" and nowPending[ty.UpperBound] then
-                nowPending[ty] = nil
-            end
-        end
-
-        pending = nowPending
-    else
-        pending = a.pending or b.pending
+        pending[ty] = intersect
     end
 
     return {
@@ -857,11 +853,9 @@ local function intersect(a: NormalizedType, b: NormalizedType, inside: { [Type]:
         end
     end
 
-    local pending: { [Type]: NormalizedType }? = nil
+    local pending: { [Type]: NormalizedType } = {}
 
-    if a.pending then
-        pending = {}
-
+    do
         for ty, intersectsWith in a.pending do
             local nowInside = inside or {}
 
@@ -870,16 +864,11 @@ local function intersect(a: NormalizedType, b: NormalizedType, inside: { [Type]:
             end
             nowInside[ty] = true
 
-            local bTy = b.pending and b.pending[ty]
+            local bTy = b.pending[ty]
             pending[ty] = intersect(intersectsWith, bTy or b)
 
             nowInside[ty] = nil
         end
-    end
-
-    if b.pending then
-        pending = pending or {}
-        assert(pending)
 
         for ty, intersectsWith in b.pending do
             local nowInside = inside or {}
@@ -889,7 +878,7 @@ local function intersect(a: NormalizedType, b: NormalizedType, inside: { [Type]:
             end
             nowInside[ty] = true
 
-            local aTy = a.pending and a.pending[ty]
+            local aTy = a.pending[ty]
 
             if pending[ty] then
                 pending[ty] = intersect(pending[ty], aTy or a, nowInside)
@@ -930,10 +919,11 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
     local strings = { cofinite = false, singletons = {} }
     local lists = { cofinite = false, items = {} }
     local functions = nil
-    local pending: { [Type]: NormalizedType }? = nil
+    local pending: { [Type]: NormalizedType } = {}
 
     if ty.Kind == "error" then
         errors = true
+
     elseif ty.Kind == "unknown" then
         units = true
         nils = true
@@ -943,13 +933,13 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
         strings.cofinite = true
         lists = { cofinite = true, items = {} }
         functions = {}
+
     elseif ty.Kind == "never" then
         -- Default state.
-    elseif ty.Kind == "Free" or ty.Kind == "Generic" or ty.Kind == "PendingExpansion" then
-        local nowPending = pending or {}
 
-        nowPending[ty] = normalizedUnknown()
-        pending = nowPending
+    elseif ty.Kind == "Free" or ty.Kind == "Generic" or ty.Kind == "PendingExpansion" then
+        pending[ty] = normalizedUnknown()
+
     elseif ty.Kind == "Primitive" then
         if ty.Primitive == "Unit" then
             units = true
@@ -1270,7 +1260,8 @@ end
 
 local function decomposeToSingletons(n: NormalizedType): { NormalizedType }?
     if n.numbers or n.strings.cofinite or (n.lists.cofinite or #n.lists.items > 0)
-        or n.functions or n.pending then
+        or n.functions or next(n.pending :: any) ~= nil
+    then
         return nil
     end
 
@@ -1537,10 +1528,6 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
 end
 
 local function freeTypesOf(n: NormalizedType): { Type }?
-    if not n.pending then
-        return nil
-    end
-
     local frees = {}
 
     for ty, _ in n.pending do
@@ -1710,20 +1697,18 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
         end
     end
 
-    if a.pending then
-        for ty, upperBound in a.pending do
-            local otherBound = b.pending and b.pending[ty]
-            local upperBoundResult
+    for ty, upperBound in a.pending do
+        local otherBound = b.pending[ty]
+        local upperBoundResult
 
-            if otherBound then
-                upperBoundResult = isSubtypeOf(upperBound, otherBound)
-            else
-                upperBoundResult = isSubtypeOf(upperBound, b)
-            end
+        if otherBound then
+            upperBoundResult = isSubtypeOf(upperBound, otherBound)
+        else
+            upperBoundResult = isSubtypeOf(upperBound, b)
+        end
 
-            if not upperBoundResult.holds then
-                return fail(`Unexpected \`{ awn.typeToString(ty) }{ if isUnknown(upperBound) then "" else " & " .. normalizationToString(upperBound) }\``)
-            end
+        if not upperBoundResult.holds then
+            return fail(`Unexpected \`{ awn.typeToString(ty) }{ if isUnknown(upperBound) then "" else " & " .. normalizationToString(upperBound) }\``)
         end
     end
 
@@ -2190,7 +2175,7 @@ local function normalizationToType(n: NormalizedType): Type
             end
         end
 
-        if n.pending then
+        if next(n.pending :: any) ~= nil then
             local pends = {}
             local pendsOrdered = keysOf(n.pending)
 

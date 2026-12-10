@@ -34,7 +34,7 @@ type NeverType = {
 -- "Mixed"    = Appears in both kinds of positions, generalize.
 type Polarity = "Unknown" | "Negative" | "Positive" | "Mixed"
 
--- `[T <:] 'a [<: U]`.
+-- `T <: 'a <: U`.
 type FreeType = {
     read Kind: "Free",
     Id: number,
@@ -133,12 +133,16 @@ type NormalizedStringType = {
     read singletons: { read [string]: nil | true },
 }
 
+type NormalizedListItemType = {
+    read read: NormalizedType,
+    read write: NormalizedType,
+}
+
 type NormalizedListType = {
     -- If `true`, `read` and `write` must be `never`, and we're the top.
     -- If `false`, we're `{ read read, write write }`.
     read cofinite: boolean,
-    read read: NormalizedType,
-    read write: NormalizedType,
+    read items: { read NormalizedListItemType? },
 }
 
 type NormalizedFunctionComponentType = {
@@ -162,7 +166,7 @@ export type NormalizedType = {
     read numbers:  boolean,
     read strings:  NormalizedStringType,
     -- TODO: This shouldn't be optional.
-    read lists: NormalizedListType?,
+    read lists: NormalizedListType,
     -- `nil` = not present.
     read functions: NormalizedFunctionType?,
     -- Union of generic/free/pending expansion types. Key is the type, value is what it is being intersected with
@@ -398,6 +402,7 @@ local function removeType(haystack, needle)
     return removeType_(haystack, needle, {})
 end
 
+--[[
 local function normalizedNever(): NormalizedType
     return {
         errors = false,
@@ -406,10 +411,11 @@ local function normalizedNever(): NormalizedType
         booleans = { hasTrue = false, hasFalse = false },
         numbers = false,
         strings = { cofinite = false, singletons = {} },
-        lists = nil,
+        lists = { cofinite = false, items = {} },
         functions = nil,
     }
 end
+]]--
 
 local function normalizedUnknown(): NormalizedType
     return {
@@ -419,7 +425,7 @@ local function normalizedUnknown(): NormalizedType
         booleans = { hasTrue = true, hasFalse = true },
         numbers = true,
         strings = { cofinite = true, singletons = {} },
-        lists = { cofinite = true, read = normalizedNever(), write = normalizedNever() },
+        lists = { cofinite = true, items = {} },
         functions = {},
     }
 end
@@ -448,9 +454,9 @@ local function isNever(n: NormalizedType)
         and isBooleanNever(n.booleans)
         and not n.numbers
         and isStringNever(n.strings)
-        and not n.lists
+        and (not n.lists.cofinite and #n.lists.items == 0)
         and not n.functions
-        and not n.pending
+        and (not n.pending or next(n.pending) == nil)
 end
 
 local function isUnknown(n: NormalizedType)
@@ -461,7 +467,7 @@ local function isUnknown(n: NormalizedType)
         and isBooleanTop(n.booleans)
         and n.numbers
         and isStringTop(n.strings)
-        and (n.lists and n.lists.cofinite)
+        and (n.lists.cofinite and #n.lists.items == 0)
         and (n.functions and not n.functions.components)
     )
 end
@@ -470,7 +476,7 @@ end
 -- The "pending" types (generics, type function instances, and free types), however, have no theoretical negation.
 local function hasNonNegatables(n: NormalizedType): boolean
     return not not (
-        (n.lists and not n.lists.cofinite)
+        (not n.lists.cofinite and #n.lists.items > 0)
         or (n.functions and n.functions.components)
         -- TODO luau cast.
         or (n.pending and next(n.pending :: any) ~= nil)
@@ -494,7 +500,7 @@ local function negate(n: NormalizedType): NormalizedType
         booleans = { hasTrue = not n.booleans.hasTrue, hasFalse = not n.booleans.hasFalse },
         numbers = not n.numbers,
         strings = strings,
-        lists = if n.lists then nil else { cofinite = true, read = normalizedNever(), write = normalizedNever() },
+        lists = { cofinite = not n.lists.cofinite, items = {} },
         functions = if n.functions then nil else {},
     }
 end
@@ -570,18 +576,37 @@ local function union(a: NormalizedType, b: NormalizedType): NormalizedType
 
     local lists = nil
 
-    if a.lists and b.lists then
-        if a.lists.cofinite or b.lists.cofinite then
-            lists = { cofinite = true, read = normalizedNever(), write = normalizedNever() }
-        else
-            lists = {
-                cofinite = false,
-                read = union(a.lists.read, b.lists.read),
-                write = awn.intersect(a.lists.write, b.lists.write),
-            }
-        end
+    if a.lists.cofinite or b.lists.cofinite then
+        assert(#a.lists.items == 0 and #b.lists.items == 0)
+        lists = { cofinite = true, items = {} }
     else
-        lists = a.lists or b.lists
+        local items = table.clone(a.lists.items) :: { NormalizedListItemType? }
+
+        for _, bi in b.lists.items do
+            local redundant = false
+
+            for ii, i in items do
+                local r1 = awn.isListSubtypeOf(i, bi)
+                local r2 = awn.isListSubtypeOf(bi, i)
+
+                if r1.holds and #r1.requiredBoundsChanges == 0 then
+                    items[ii] = bi
+                    redundant = true
+                elseif r2.holds and #r2.requiredBoundsChanges == 0 then
+                    redundant = true
+                    break
+                end
+            end
+
+            if not redundant then
+                table.insert(items, bi)
+            end
+        end
+
+        lists = {
+            cofinite = false,
+            items = items,
+        }
     end
 
     local functions = nil
@@ -760,16 +785,36 @@ local function intersect(a: NormalizedType, b: NormalizedType, inside: { [Type]:
 
     local lists = nil
 
-    if a.lists and b.lists then
-        if a.lists.cofinite or b.lists.cofinite then
-            lists = if a.lists.cofinite then b.lists else a.lists
-        else
-            lists = {
-                cofinite = false,
-                read = awn.intersect(a.lists.read, b.lists.read),
-                write = union(a.lists.write, b.lists.write),
-            }
+    if a.lists.cofinite or b.lists.cofinite then
+        lists = if a.lists.cofinite then b.lists else a.lists
+    else
+        local items = table.clone(a.lists.items) :: { NormalizedListItemType? }
+
+        for _, bi in b.lists.items do
+            local redundant = false
+
+            for ii, i in items do
+                local r1 = awn.isListSubtypeOf(i, bi)
+                local r2 = awn.isListSubtypeOf(bi, i)
+
+                if r1.holds and #r1.requiredBoundsChanges == 0 then
+                    redundant = true
+                elseif r2.holds and #r2.requiredBoundsChanges == 0 then
+                    items[ii] = bi
+                    redundant = true
+                    break
+                end
+            end
+
+            if not redundant then
+                table.insert(items, bi)
+            end
         end
+
+        lists = {
+            cofinite = false,
+            items = items,
+        }
     end
 
     local functions = nil
@@ -883,7 +928,7 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
     local booleans = { hasTrue = false, hasFalse = false }
     local numbers = false
     local strings = { cofinite = false, singletons = {} }
-    local lists = nil
+    local lists = { cofinite = false, items = {} }
     local functions = nil
     local pending: { [Type]: NormalizedType }? = nil
 
@@ -896,7 +941,7 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
         booleans.hasFalse = true
         numbers = true
         strings.cofinite = true
-        lists = { cofinite = true, read = normalizedNever(), write = normalizedNever() }
+        lists = { cofinite = true, items = {} }
         functions = {}
     elseif ty.Kind == "never" then
         -- Default state.
@@ -918,7 +963,7 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
         elseif ty.Primitive == "string" then
             strings.cofinite = true
         elseif ty.Primitive == "list" then
-            lists = { cofinite = true, read = normalizedNever(), write = normalizedNever() }
+            lists = { cofinite = true, items = {} }
         elseif ty.Primitive == "function" then
             functions = {}
         else
@@ -937,7 +982,7 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
             error(`Invalid singleton kind '{ typeof(ty.Value) }'.`)
         end
     elseif ty.Kind == "List" then
-        lists = { cofinite = false, read = normalize_(ty.Read, inside), write = normalize_(ty.Write, inside) }
+        lists = { cofinite = false, items = { { read = normalize_(ty.Read, inside), write = normalize_(ty.Write, inside) } } }
 
     elseif ty.Kind == "Function" then
         local params = table.create<<NormalizedType>>(#ty.Parameters)
@@ -1063,14 +1108,14 @@ local function subtypeFailure(surpressed: boolean, a: NormalizedType, b: Normali
     }
 end
 
-local function appendPath(r: SubtypingResult, with: string): SubtypingResult
+local function appendPath(r: SubtypingResult, with: string, a: NormalizedType, b: NormalizedType): SubtypingResult
     assert(not r.holds)
     return {
         holds = false,
         surpressed = r.surpressed,
 
-        a = r.a,
-        b = r.b,
+        a = a,
+        b = b,
         variance = r.variance,
         failedPath = r.failedPath .. " " .. with,
     }
@@ -1224,7 +1269,8 @@ local function intersectApplicableReturns(components: { read NormalizedFunctionC
 end
 
 local function decomposeToSingletons(n: NormalizedType): { NormalizedType }?
-    if n.numbers or n.strings.cofinite or n.lists or n.functions or n.pending then
+    if n.numbers or n.strings.cofinite or (n.lists.cofinite or #n.lists.items > 0)
+        or n.functions or n.pending then
         return nil
     end
 
@@ -1293,15 +1339,15 @@ local function normalizedFunctionComponentToFunctionType(nfc: NormalizedFunction
     )
 end
 
-local function isListSubtypeOf(a: NormalizedListType, b: NormalizedListType): SubtypingResult
+local function isListSubtypeOf(a: NormalizedListItemType, b: NormalizedListItemType): SubtypingResult
     local r1 = awn.isSubtypeOf(a.read, b.read)
     if not r1.holds then
-        return r1
+        return appendPath(r1, "when reading", a.read, b.read)
     end
 
     local r2 = awn.isSupertypeOf(a.write, b.write)
     if not r2.holds then
-        return r2
+        return appendPath(r2, "when writing", a.write, b.write)
     end
 
     local changes: { RequiredBoundsChange } = {}
@@ -1612,36 +1658,42 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
 
     local requiredChanges: { RequiredBoundsChange } = {}
 
-    if a.lists and not b.lists then
-        return fail(`Unexpected list`)
-    end
+    -- `list </: { T }`
+    if a.lists.cofinite and not b.lists.cofinite then
+        return fail("Unexpected `list`")
+    elseif not a.lists.cofinite and b.lists.cofinite then
+        -- TODO.
+        -- if isListSubtypeOf(a.lists, b.lists).holds then
+        --     return subtypeFailure(surpressed, "List was excluded")
+        -- end
 
-    if a.lists then
-        assert(b.lists)
-        -- `list </: { T }`
-        if a.lists.cofinite and not b.lists.cofinite then
-            return fail("Unexpected `list`")
-        elseif not a.lists.cofinite and b.lists.cofinite then
-            -- TODO.
-            -- if isListSubtypeOf(a.lists, b.lists).holds then
-            --     return subtypeFailure(surpressed, "List was excluded")
-            -- end
+    elseif a.lists.cofinite and b.lists.cofinite then
+        -- TODO.
 
-        elseif a.lists.cofinite and b.lists.cofinite then
-            local r = isListSubtypeOf(b.lists, a.lists)
-            if not r.holds then
-                return appendPath(r, "in list items")
+    elseif not a.lists.cofinite and not b.lists.cofinite then
+        for _, al in a.lists.items do
+            local ok = false
+            local failed
+
+            for _, bl in b.lists.items do
+                local r = isListSubtypeOf(al, bl)
+
+                if r.holds then
+                    table.move(r.requiredBoundsChanges, 1, #r.requiredBoundsChanges, #requiredChanges + 1, requiredChanges)
+                    ok = true
+                    break
+                end
+
+                failed = r
             end
 
-            table.move(r.requiredBoundsChanges, 1, #r.requiredBoundsChanges, #requiredChanges + 1, requiredChanges)
-
-        elseif not a.lists.cofinite and not b.lists.cofinite then
-            local r = isListSubtypeOf(a.lists, b.lists)
-            if not r.holds then
-                return appendPath(r, "in list items")
+            if not ok then
+                if failed then
+                    return appendPath(failed, "in list items", a, b)
+                else
+                    return fail(`List not allowed`)
+                end
             end
-
-            table.move(r.requiredBoundsChanges, 1, #r.requiredBoundsChanges, #requiredChanges + 1, requiredChanges)
         end
     end
 
@@ -2098,16 +2150,19 @@ local function normalizationToType(n: NormalizedType): Type
             end
         end
 
-        if n.lists then
-            if n.lists.cofinite then
-                table.insert(t, topListType)
-            else
-                if n.lists.read or n.lists.write then
-                    table.insert(t, listType(
-                        normalizationToType(n.lists.read),
-                        normalizationToType(n.lists.write)
-                    ))
-                end
+        if n.lists.cofinite then
+            table.insert(t, topListType)
+        else
+            local l = table.create<<Type>>(#n.lists.items)
+
+            for i, li in n.lists.items do
+                l[i] = listType(normalizationToType(li.read), normalizationToType(li.write))
+            end
+
+            if #l > 1 then
+                table.insert(t, unionType(l))
+            elseif #l == 1 then
+                table.insert(t, l[1])
             end
         end
 
@@ -2179,6 +2234,8 @@ local function normalizationToType(n: NormalizedType): Type
     end
 
     if #t == 0 then
+        assert(isNever(n))
+
         local ty = table.clone(neverType)
         ty.AliasName = n.aliasName
 
@@ -2509,11 +2566,7 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
 
     elseif ty.Kind == "List" then
         gatherFreeTypeSubstitutions_(state, ty.Read, "readable list items of " .. name)
-
-        state.polarity = invert(state.polarity)
         gatherFreeTypeSubstitutions_(state, ty.Write, "writable list items of " .. name)
-
-        state.polarity = invert(state.polarity)
 
     elseif ty.Kind == "Function" then
         state.polarity = invert(state.polarity)
@@ -2858,6 +2911,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         local ty = anno or expected or interiorFreeType(state)
         local value = if expr.Declaration.Value then infer(state, expr.Declaration.Value, ty) else nilType
 
+        simplify(value)
         constrainSubtype(state, if expr.Declaration.Value then expr.Declaration.Value.span else expr.span, value, ty)
 
         state.currentScope.bindings[expr.Declaration.Name] = anno or ty
@@ -3368,14 +3422,15 @@ local function items_TypeFunction(arguments: { read Type }): ReductionResult
         return fail(`Expected list type, got '{ typeToString(arguments[1]) }'.`)
     end
 
-    if norm.lists then
-        if norm.lists.cofinite then
-            return ok(unknownType)
-        else
-            return ok(normalizationToType(norm.lists.read))
-        end
+    if norm.lists.cofinite then
+        return ok(unknownType)
     else
-        return ok(neverType)
+        local itemsTy = freeType()
+        local extractTy = listType(itemsTy, neverType)
+        subtypingRelation(arguments[1], extractTy)
+
+        assert(itemsTy.Kind == "Free")
+        return ok(simplify(itemsTy.LowerBound))
     end
 end
 
@@ -3642,6 +3697,7 @@ awn.isSupertypeOf = isSupertypeOf
 awn.isExactly = isExactly
 awn.isUnknown = isUnknown
 awn.isNever = isNever
+awn.isListSubtypeOf = isListSubtypeOf
 
 awn.intersect = intersect
 awn.negate = negate

@@ -50,8 +50,8 @@ type GenericType = {
 
 -- Types of the form `T<U>`, where they may have generics that need to be substituted,
 -- or are type functions.
-type PendingExpansionType = {
-    read Kind: "PendingExpansion",
+type TypeInstantiationType = {
+    read Kind: "TypeInstantiation",
     read Name: string,
     read Arguments: { read Type? },
 }
@@ -106,18 +106,18 @@ type TypeData =
     | ErrorType
     | NeverType
     | UnknownType
-    | PrimitiveType
-    | ListType
-    | SingletonType
+    | FreeType
     | GenericType
+    | TypeInstantiationType
+    | PrimitiveType
+    | SingletonType
+    | ListType
     | FunctionType
-    | PendingExpansionType
     | NegationType
     | UnionType
     | IntersectionType
-    | FreeType
 
-type TypeShared = { AliasName: string? }
+type TypeShared = { alias: string? }
 
 export type Type = TypeData & TypeShared
 
@@ -158,7 +158,7 @@ type NormalizedFunctionType = {
 }
 
 export type NormalizedType = {
-    aliasName: string?,
+    alias: string?,
     read errors:   boolean,
     read units:    boolean,
     read nils:     boolean,
@@ -221,9 +221,9 @@ local function genericType(name: string?)
     }
 end
 
-local function pendingExpansionType(name: string, arguments: { read Type })
+local function typeInstantiationType(name: string, arguments: { read Type })
     return makeType{
-        Kind = "PendingExpansion",
+        Kind = "TypeInstantiation",
         Name = name,
         Arguments = arguments,
     }
@@ -500,15 +500,13 @@ local function negate(n: NormalizedType): NormalizedType
         errors = true
     end
 
-    local strings = { cofinite = not n.strings.cofinite, singletons = n.strings.singletons }
-
     return {
         errors = errors,
         units = not n.units,
         nils = not n.nils,
         booleans = { hasTrue = not n.booleans.hasTrue, hasFalse = not n.booleans.hasFalse },
         numbers = not n.numbers,
-        strings = strings,
+        strings = { cofinite = not n.strings.cofinite, singletons = n.strings.singletons },
         lists = { cofinite = not n.lists.cofinite, items = {} },
         functions = if n.functions then nil else {},
         pending = {},
@@ -937,7 +935,7 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
     elseif ty.Kind == "never" then
         -- Default state.
 
-    elseif ty.Kind == "Free" or ty.Kind == "Generic" or ty.Kind == "PendingExpansion" then
+    elseif ty.Kind == "Free" or ty.Kind == "Generic" or ty.Kind == "TypeInstantiation" then
         pending[ty] = normalizedUnknown()
 
     elseif ty.Kind == "Primitive" then
@@ -1023,7 +1021,7 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
         end
     end
 
-    n.aliasName = ty.AliasName
+    n.alias = ty.alias
     inside[ty] = nil
 
     return n
@@ -1666,7 +1664,7 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
                 local r = isListSubtypeOf(al, bl)
 
                 if r.holds then
-                    table.move(r.requiredBoundsChanges, 1, #r.requiredBoundsChanges, #requiredChanges + 1, requiredChanges)
+                    table.move(r.requiredBoundsChanges :: any, 1, #r.requiredBoundsChanges, #requiredChanges + 1, requiredChanges)
                     ok = true
                     break
                 end
@@ -1691,7 +1689,7 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
         local result = awn.isFunctionSubtypeOf(a.functions, b.functions, a, b)
 
         if result.holds then
-            table.move(result.requiredBoundsChanges, 1, #result.requiredBoundsChanges, #requiredChanges + 1, requiredChanges)
+            table.move(result.requiredBoundsChanges :: any, 1, #result.requiredBoundsChanges, #requiredChanges + 1, requiredChanges)
         else
             return result
         end
@@ -1781,7 +1779,7 @@ local function typeToString_(ty: Type, state: ToStringState): string
         if state.inside[ty] then
             state.recursiveTypeCount += 1
 
-            local name = ty.AliasName or `t{ state.recursiveTypeCount }`
+            local name = ty.alias or `t{ state.recursiveTypeCount }`
             state.recursive[ty] = name
 
             return name
@@ -1841,8 +1839,8 @@ local function typeToString_(ty: Type, state: ToStringState): string
         end
     end
 
-    if ty.AliasName and ty.AliasName ~= opts.Alias then
-        str = ty.AliasName
+    if ty.alias and ty.alias ~= opts.Alias then
+        str = ty.alias
     elseif ty.Kind == "error" then
         str = "*error*"
     elseif ty.Kind == "never" then
@@ -1909,7 +1907,7 @@ local function typeToString_(ty: Type, state: ToStringState): string
             str = `({ str })`
         end
 
-    elseif ty.Kind == "PendingExpansion" then
+    elseif ty.Kind == "TypeInstantiation" then
         local arguments = table.create<<string>>(#ty.Arguments)
 
         for i, a in ty.Arguments do
@@ -2185,13 +2183,13 @@ local function normalizationToType(n: NormalizedType): Type
 
                 if a.Kind == "Generic" then
                     as = a.Name or ""
-                elseif a.Kind == "PendingExpansion" then
+                elseif a.Kind == "TypeInstantiation" then
                     as = a.Name
                 end
 
                 if b.Kind == "Generic" then
                     bs = b.Name or ""
-                elseif b.Kind == "PendingExpansion" then
+                elseif b.Kind == "TypeInstantiation" then
                     bs = b.Name
                 end
 
@@ -2222,7 +2220,7 @@ local function normalizationToType(n: NormalizedType): Type
         assert(isNever(n))
 
         local ty = table.clone(neverType)
-        ty.AliasName = n.aliasName
+        ty.alias = n.alias
 
         return ty
 
@@ -2231,14 +2229,14 @@ local function normalizationToType(n: NormalizedType): Type
 
         if ty.Kind ~= "Primitive" and ty.Kind ~= "never" and ty.Kind ~= "unknown" and ty.Kind ~= "Generic" and ty.Kind ~= "Free" then
             ty = table.clone(ty)
-            ty.AliasName = n.aliasName
+            ty.alias = n.alias
         end
 
         return ty
     end
 
     local ty = unionType(t)
-    ty.AliasName = n.aliasName
+    ty.alias = n.alias
 
     return ty
 end
@@ -2368,14 +2366,14 @@ local function substituteAllIn_(ty: Type, state: SubstitutionState): Type
 
         replacement = intersectionType(components)
 
-    elseif ty.Kind == "PendingExpansion" then
+    elseif ty.Kind == "TypeInstantiation" then
         local arguments = table.create<<Type>>(#ty.Arguments)
 
         for i, a in ty.Arguments do
             arguments[i] = substituteAllIn_(a, state)
         end
 
-        replacement = pendingExpansionType(ty.Name, arguments)
+        replacement = typeInstantiationType(ty.Name, arguments)
     else
         unreachable(ty.Kind)
         error(`Unreachable.`)
@@ -2573,7 +2571,7 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
         end
     elseif ty.Kind == "Negation" then
         gatherFreeTypeSubstitutions_(state, ty.Negated, `negation of { name }`)
-    elseif ty.Kind == "PendingExpansion" then
+    elseif ty.Kind == "TypeInstantiation" then
         local prevPolarity = state.polarity
 
         state.polarity = "Positive"
@@ -2821,7 +2819,7 @@ local function typeAnnotationToType_(span: caw.Span, annotation: caw.TypeAnnotat
             arguments[i] = typeAnnotationToType_(span, a)
         end
 
-        return pendingExpansionType(annotation.Name, arguments)
+        return typeInstantiationType(annotation.Name, arguments)
 
     elseif annotation.Kind == "Negation" then
         return negationType(typeAnnotationToType_(span, annotation.Negated))
@@ -3286,7 +3284,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
 
         local ty = typeAnnotationToType(expr.span, expr.Value)
         typeEnvGenericParameters[ty] = gens
-        ty.AliasName = expr.Name
+        ty.alias = expr.Name
 
         if gens then
             for _, genTy in gens do
@@ -3365,10 +3363,10 @@ type TypeFunction = {
 -- local typeFunctionsStuckOnTypeFunctions: { [Type]: { Type } } = {}
 
 local function stick(typeFunction: TypeFunction, me: Type, ty: Type): Stuck | false
-    if (ty.Kind == "Generic" and not typeFunction.canReduceGenerics) or ty.Kind == "Free" or ty.Kind == "PendingExpansion" then
+    if (ty.Kind == "Generic" and not typeFunction.canReduceGenerics) or ty.Kind == "Free" or ty.Kind == "TypeInstantiation" then
         return stuck()
     --[[
-    elseif ty.Kind == "PendingExpansion" then
+    elseif ty.Kind == "TypeInstantiation" then
         if typeFunctionsStuckOnTypeFunctions[ty] then
             table.insert(typeFunctionsStuckOnTypeFunctions[ty], me)
         else
@@ -3450,7 +3448,7 @@ local function reduceTypeFunctions(ty: Type): Type
         or ty.Kind == "Generic" or ty.Kind == "Free"
     then
         inited = ty
-    elseif ty.Kind == "PendingExpansion" then
+    elseif ty.Kind == "TypeInstantiation" then
         log(`Trying to reduce '{ typeToString(ty) }'`)
 
         local typeFunction = typeFunctions[ty.Name]
@@ -3546,7 +3544,7 @@ local function reduceTypeFunctions(ty: Type): Type
         error(`Unreachable.`)
     end
 
-    inited.AliasName = ty.AliasName
+    inited.alias = ty.alias
     return inited
 end
 
@@ -3571,7 +3569,7 @@ local function dumpResults(state: InferenceState)
     for _, k in typeAssociationsOrdered do
         local t = state.currentScope.bindings[k]
         if t then
-            print(`{ k }: { t.AliasName or typeToString(reduceTypeFunctions(t)) }`)
+            print(`{ k }: { t.alias or typeToString(reduceTypeFunctions(t)) }`)
         end
     end
 
@@ -3711,7 +3709,7 @@ awn.topFunctionType = topFunctionType
 
 awn.freeType = freeType
 awn.genericType = genericType
-awn.pendingExpansionType = pendingExpansionType
+awn.typeInstantiationType = typeInstantiationType
 awn.singletonType = singletonType
 awn.listType = listType
 awn.functionType = functionType

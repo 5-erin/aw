@@ -372,7 +372,7 @@ local function removeType_(haystack: Type, needle: Type, seen: { [Type]: nil | t
 
     if haystack.Kind == "Free" then
         if haystack.UpperBound == needle and haystack.LowerBound == needle then
-            log(`Effective reduction of { awn.typeToString(haystack) } to { awn.typeToString(needle) }`)
+            log(`Tiebreaking { awn.typeToString(haystack) } and { awn.typeToString(needle) }`)
             return cleanBounds(tiebreak(haystack, needle))
         end
 
@@ -1744,8 +1744,6 @@ local function isExactly(a: NormalizedType, b: NormalizedType): SubtypingResult
     }
 end
 
-local genericTypeNameCount = 0
-local freeTypeNameCount = 0
 local typeEnv: { read [string]: Type? }
 local localTypeEnv: { [string]: Type? } = {}
 
@@ -1758,6 +1756,9 @@ type ToStringOptions = {
 type ToStringState = {
     options: ToStringOptions,
     assignedNames: { [Type]: string? },
+    names: { [string]: true? },
+    genericNameCount: number,
+    freeNameCount: number,
     recursiveTypeCount: number,
     inside: { [Type]: true? },
     recursive: { [Type]: string? },
@@ -1797,23 +1798,24 @@ local function typeToString_(ty: Type, state: ToStringState): string
         if already then
             return already
         else
-            local name = string.char((genericTypeNameCount + 19) % 26 + 65)
+            local name = string.char((state.genericNameCount + 19) % 26 + 65)
 
-            if genericTypeNameCount > 25 then
-                name ..= genericTypeNameCount // 25 + 1
+            if state.genericNameCount > 25 then
+                name ..= state.genericNameCount // 25 + 1
             end
 
-            while typeEnv[name] do
-                genericTypeNameCount += 1
-                name = string.char((genericTypeNameCount + 19) % 26 + 65)
+            while state.names[name] do
+                state.genericNameCount += 1
+                name = string.char((state.genericNameCount + 19) % 26 + 65)
 
-                if genericTypeNameCount > 25 then
-                    name ..= genericTypeNameCount // 25 + 1
+                if state.genericNameCount > 25 then
+                    name ..= state.genericNameCount // 25 + 1
                 end
             end
 
             state.assignedNames[tyvar] = name
-            genericTypeNameCount += 1
+            state.names[name] = true
+            state.genericNameCount += 1
 
             return name
         end
@@ -1826,14 +1828,14 @@ local function typeToString_(ty: Type, state: ToStringState): string
         if already then
             return already
         else
-            local name = `'{ string.char(freeTypeNameCount % 26 + 97) }`
+            local name = `'{ string.char(state.freeNameCount % 26 + 97) }`
 
-            if freeTypeNameCount > 25 then
-                name ..= freeTypeNameCount // 25 + 1
+            if state.freeNameCount > 25 then
+                name ..= state.freeNameCount // 25 + 1
             end
 
             state.assignedNames[tyvar] = name
-            freeTypeNameCount += 1
+            state.freeNameCount += 1
 
             return name
         end
@@ -1885,6 +1887,11 @@ local function typeToString_(ty: Type, state: ToStringState): string
 
             for i, gen in ty.Generics do
                 gens[i] = typeToString_(gen, state)
+
+                assert(gen.Kind == "Generic")
+                if gen.Name then
+                    state.names[gen.Name] = true
+                end
             end
 
             str = `<{ table.concat(gens, ", ") }>`
@@ -1994,16 +2001,14 @@ end
 local loggingAssignedNames = {}
 
 local function typeToString_inner(ty, tsopts: ToStringOptions?)
-    if not logInference then
-        genericTypeNameCount = 0
-        freeTypeNameCount = 0
-    end
-
     local opts: ToStringOptions = tsopts or {}
     local state: ToStringState = {
         options = opts,
         assignedNames = if logInference then loggingAssignedNames else {},
+        names = {},
         recursiveTypeCount = 0,
+        genericNameCount = 0,
+        freeNameCount = 0,
         inside = {},
         recursive = {},
         currentlyRecursing = nil,
@@ -2011,6 +2016,10 @@ local function typeToString_inner(ty, tsopts: ToStringOptions?)
         indent = "",
         wantParens = false,
     }
+
+    for _, name in state.assignedNames do
+        state.names[name] = true
+    end
 
     typeToString_(ty, state)
     local str = typeToString_(ty, state)
@@ -2185,15 +2194,24 @@ local function normalizationToType(n: NormalizedType): Type
                     as = a.Name or ""
                 elseif a.Kind == "TypeInstantiation" then
                     as = a.Name
+                elseif a.Kind == "Free" then
+                    as = a.Id
                 end
 
                 if b.Kind == "Generic" then
                     bs = b.Name or ""
                 elseif b.Kind == "TypeInstantiation" then
                     bs = b.Name
+                elseif b.Kind == "Free" then
+                    bs = b.Id
                 end
 
-                return as < bs
+                if typeof(as) == typeof(bs) then
+                    -- TODO luau cast.
+                    return as < bs :: any
+                else
+                    return false
+                end
             end)
 
             for _, ty in pendsOrdered do
@@ -2206,12 +2224,10 @@ local function normalizationToType(n: NormalizedType): Type
                 end
             end
 
-            if #pends > 0 then
-                if #pends == 1 then
-                    table.insert(t, pends[1])
-                else
-                    table.insert(t, unionType(pends))
-                end
+            if #pends == 1 then
+                table.insert(t, pends[1])
+            elseif #pends > 1 then
+                table.insert(t, unionType(pends))
             end
         end
     end
@@ -2484,19 +2500,12 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
 
             -- When concretizing, we always want to take the lower bound.
             if polarity == "Mixed" and not opts.alwaysConcretize then
-                local normLower = normalize(lower)
-
                 -- We do not support generic constraints yet. If we have an upper bound, clip it to that bound instead.
                 if isUnknown(normUpper) then
                     local gen = genericType()
                     table.insert(state.generics, gen)
 
-                    if isNever(normLower) or isExactly(normLower, normUpper).holds then
-                        replacement = gen
-                    else
-                        replacement = makeUnion(gen, lower)
-                    end
-
+                    replacement = makeUnion(gen, lower)
                     log(`Introduced generic { typeToString(gen) } in { typeToString(replacement) } for { typeToString(ty) }`)
                 else
                     log(`{ typeToString(ty, { HideFreeTypeBounds = true }) } will be clipped to its upper bound '{ typeToString(upper) }' even though it appears in a generic position`)
@@ -2522,6 +2531,8 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
                     )
                     ]]--
 
+                    log(`{ typeToString(ty) } could not be inferred in a force-concretizing context`)
+
                     -- TODO SPECIAL CASE.
                     if opts.alwaysConcretize then
                         replacement = unknownType
@@ -2545,6 +2556,8 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
 
             state.inside[ty] = nil
             gatherFreeTypeSubstitutions_(state, replacement, name)
+            gatherFreeTypeSubstitutions_(state, ty.UpperBound, name)
+            gatherFreeTypeSubstitutions_(state, ty.LowerBound, name)
         end
 
     elseif ty.Kind == "List" then

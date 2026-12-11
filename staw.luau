@@ -94,7 +94,7 @@ local function expectType(result: CheckResult, name: string)
         error(`FAILTEST: '{ name }' was not defined.`)
     end
 
-    return expect(awn.typeToString(var))
+    return expect(awn.typeToString(awn.simplify(var)))
 end
 
 local function expectError(result: CheckResult, index: number)
@@ -299,7 +299,7 @@ test("infer() VariadicArguments", function()
             let x = ...
             return x
         end
-    ]])), "f").toBe("<U>(...U) -> U")
+    ]])), "f").toBe("<T, U>(...(T & U) | U) -> T | U")
 end)
 
 test("error parse VariadicArguments not variadic", function()
@@ -316,7 +316,7 @@ test("infer() VariadicSelection", function()
         function f(x, ...)
             return ...[x]
         end
-    ]])), "f").toBe("<U>(number, ...U) -> U")
+    ]])), "f").toBe("<T>(number, ...T) -> T")
 end)
 
 test("error parse VariadicSelection not variadic", function()
@@ -498,7 +498,7 @@ end)
 
 test("recursive parameter bounds", function()
     expectType(requireNoErrors(check("function f(x, y) x = y y = x end")), "f")
-        .toBe("<V>(V, V) -> V")
+        .toBe("<T>(T, T) -> T")
 end)
 
 test("typeToString() negated", function()
@@ -604,7 +604,7 @@ test("id", function()
     ]]))
 
     expectType(result, "id")
-        .toBe("<V>(V) -> V")
+        .toBe("<T>(T) -> T")
     expectType(result, "y")
         .toBe("number")
 end)
@@ -742,10 +742,10 @@ test("bad recursive bounds", function()
         end
     ]]))
 
-    expectType(result, "a").toBe("<V>(V, V) -> V")
-    expectType(result, "b").toBe("<V>(V, V) -> V")
-    expectType(result, "c").toBe("<V>(V, V) -> V")
-    expectType(result, "d").toBe("<V>(V, V) -> { V }")
+    expectType(result, "a").toBe("<T>(T, T) -> T")
+    expectType(result, "b").toBe("<T>(T, T) -> T")
+    expectType(result, "c").toBe("<T>(T, T) -> T")
+    expectType(result, "d").toBe("<T>(T, T) -> { T }")
 end)
 
 test("free type with lower bound generalizes to union", function()
@@ -757,7 +757,7 @@ test("free type with lower bound generalizes to union", function()
 
             return x
         end
-    ]])), "f").toBe("<V>(number | V, unknown) -> number | V")
+    ]])), "f").toBe("<T>(number | T, unknown) -> number | T")
 end)
 
 test("higher order function", function()
@@ -765,7 +765,7 @@ test("higher order function", function()
         function f(x, g)
             return g(x)
         end
-    ]])), "f").toBe("<V, W>(V, (V) -> W) -> W")
+    ]])), "f").toBe("<T, U>(T, (T) -> U) -> U")
 end)
 
 test("return lower bounds generic", function()
@@ -777,7 +777,7 @@ test("return lower bounds generic", function()
                 return y
             end
         end
-    ]])), "f").toBe("<V>(V, unknown, unknown) -> V") -- TODO PROVISIONAL
+    ]])), "f").toBe("<T, U>(T | U, U, unknown) -> T | U")
 end)
 
 local function runTests(prefix: string?)

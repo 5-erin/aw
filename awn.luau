@@ -405,21 +405,6 @@ local function removeType(haystack, needle)
     return removeType_(haystack, needle, {})
 end
 
---[[
-local function normalizedNever(): NormalizedType
-    return {
-        errors = false,
-        units = false,
-        nils = false,
-        booleans = { hasTrue = false, hasFalse = false },
-        numbers = false,
-        strings = { cofinite = false, singletons = {} },
-        lists = { cofinite = false, items = {} },
-        functions = nil,
-    }
-end
-]]--
-
 local function normalizedUnknown(): NormalizedType
     return {
         errors = false,
@@ -1072,18 +1057,6 @@ local function appendPath(r: SubtypingResult, with: string, a: NormalizedType, b
     }
 end
 
-local function normalizedNil()
-    return normalize(nilType)
-end
-
-local function normalizedBoolean(singleton: boolean?)
-    return normalize(if singleton == nil then booleanType else singletonType(singleton))
-end
-
-local function normalizedString(singleton: string?)
-    return normalize(if singleton == nil then stringType else singletonType(singleton))
-end
-
 type SpeculativeBounds = { [Type]: { upper: Type, lower: Type }? }
 
 local function checkBoundsConsistency_(changes: { read RequiredBoundsChange }, stored: SpeculativeBounds, inside: { [Type]: true? }): { Type }
@@ -1187,63 +1160,6 @@ local function applyBoundsChanges(changes)
     return applyBoundsChanges_(changes, {})
 end
 
-local function intersectApplicableReturns(components: { read NormalizedFunctionComponentType? }, argument: NormalizedType): NormalizedType?
-    local applicable = {}
-
-    for _, c in components do
-        local param = c.parameters[1] or c.variadic
-
-        if #c.parameters <= 1 and c.returns then
-            local result = awn.isSubtypeOf(argument, param)
-
-            if result.holds then
-                applyBoundsChanges(result.requiredBoundsChanges)
-                table.insert(applicable, c.returns)
-            end
-        end
-    end
-
-    if #applicable == 0 then
-        return nil
-    end
-
-    local returned = applicable[1]
-
-    for i = 2, #applicable do
-        returned = intersect(returned, applicable[i])
-    end
-
-    return returned
-end
-
-local function decomposeToSingletons(n: NormalizedType): { NormalizedType }?
-    if n.numbers or n.strings.cofinite or (n.lists.cofinite or #n.lists.items > 0)
-        or not isFunctionNever(n.functions) or next(n.pending :: any) ~= nil
-    then
-        return nil
-    end
-
-    local singles = {}
-
-    if n.nils then
-        table.insert(singles, normalizedNil())
-    end
-
-    if n.booleans.hasTrue then
-        table.insert(singles, normalizedBoolean(true))
-    end
-
-    if n.booleans.hasFalse then
-        table.insert(singles, normalizedBoolean(false))
-    end
-
-    for s, _ in n.strings.items do
-        table.insert(singles, normalizedString(s))
-    end
-
-    return singles
-end
-
 local function normalizationToString(n: NormalizedType, opts: { read DoNotTryNegating: boolean? }?): string
     return awn.typeToString(awn.normalizationToType(n), { DoNotTryNegating = if opts then opts.DoNotTryNegating else false })
 end
@@ -1314,162 +1230,135 @@ function awn.isFunctionItemSubtypeOf(a: NormalizedFunctionItemType, b: Normalize
     local requiredChanges = {}
 
     for i, cb in b do
-        local singles = nil
+        local found = false
+        local failed = {}
 
-        if #cb.parameters == 1 and isNever(cb.variadic) then
-            singles = decomposeToSingletons(assert(cb.parameters[1]))
+        for ica, ca in a do
+            local signature = if #a > 1 then `'{ normalizedFunctionComponentToString(ca) }'` else "It"
+
+            if #ca.parameters ~= #cb.parameters and isNever(ca.variadic) then
+                table.insert(failed, `'{ signature }' has a differing number of parameters.`)
+                continue
+            end
+
+            local paramsMatched = true
+            local instantiate = #ca.generics > 0
+            local nonInstantiated = normalizedFunctionComponentToString(ca)
+            local instantiationFailed = false
+
+            if instantiate then
+                local aFn = normalizedFunctionComponentToFunctionType(ca)
+                local bFn = normalizedFunctionComponentToFunctionType(cb)
+                local instantiation = awn.instantiateGenericsAtCallsite(aFn, bFn, false)
+                assert(instantiation.bounds)
+
+                for _, free in instantiation.erroneous do
+                    local gen = instantiation.freeTypeToGeneric[free]
+                    local bound = instantiation.bounds[free]
+                    assert(bound)
+                    assert(free.Kind == "Free")
+
+                    if gen then
+                        table.insert(
+                            failed,
+                            `'{ awn.typeToString(gen) }' would have to be '{ awn.typeToString(bound.upper) }'`
+                                .. ` while being called with '{ awn.typeToString(bound.lower) }'.`
+                        )
+                    else
+                        table.insert(
+                            failed,
+                            `Provided '{ awn.typeToString(bound.lower) }' where '{ awn.typeToString(bound.upper) }'`
+                                .. ` was expected.`
+                        )
+                    end
+
+                    instantiationFailed = true
+                end
+
+                local instantiatedNorm = normalize(instantiation.result)
+                assert(not instantiatedNorm.functions.cofinite)
+
+                local f = instantiatedNorm.functions.items[1]
+                assert(f)
+
+                ca = assert(f[1])
+                signature = `'{ normalizedFunctionComponentToString(ca) }' (instantiation of '{ nonInstantiated }')`
+            end
+
+            if instantiationFailed then
+                continue
+            end
+
+            for i, bParam in cb.parameters do
+                local param = ca.parameters[i] or ca.variadic
+                local paramResult = awn.isSupertypeOf(param, bParam)
+
+                if paramResult.holds then
+                    -- TODO luau cast.
+                    table.move(paramResult.requiredBoundsChanges, 1, #paramResult.requiredBoundsChanges, #requiredChanges + 1, requiredChanges :: any)
+                else
+                    local paramStr = normalizationToString(assert(cb.parameters[i]))
+                    table.insert(
+                        failed,
+                        `{ signature } does not accept argument #{ i } '{ paramStr }': { paramResult.failedPath }`
+                    )
+
+                    paramsMatched = false
+                end
+            end
+
+            if #cb.parameters == 0 then
+                local variadicResult = awn.isSupertypeOf(ca.variadic, cb.variadic)
+
+                if variadicResult.holds then
+                    -- TODO luau cast.
+                    table.move(variadicResult.requiredBoundsChanges, 1, #variadicResult.requiredBoundsChanges, #requiredChanges + 1, requiredChanges :: any)
+                else
+                    local paramStr = normalizationToString(cb.variadic)
+                    table.insert(
+                        failed,
+                        `{ signature } does not accept variadics '...{ paramStr }': { variadicResult.failedPath }`
+                    )
+
+                    paramsMatched = false
+                end
+            end
+
+            if not paramsMatched then
+                continue
+            end
+
+            if ca.returns and cb.returns then
+                local returnResult = awn.isSubtypeOf(ca.returns, cb.returns)
+
+                if returnResult.holds then
+                    -- TODO luau cast.
+                    table.move(returnResult.requiredBoundsChanges, 1, #returnResult.requiredBoundsChanges, #requiredChanges + 1, requiredChanges :: any)
+                else
+                    table.insert(
+                        failed,
+                        `{ signature } does not return '{ normalizationToString(cb.returns) }'.`
+                    )
+                    continue
+                end
+            end
+
+            found = true
         end
 
-        if singles then
-            for _, single in singles do
-                local car = intersectApplicableReturns(a, single)
+        if not found then
+            local paramStrings = table.create<<string>>(#cb.parameters)
 
-                if not car then
-                    return subtypeFailure(false, nA, nB, `No overload accepts '{ normalizationToString(single) }'.`)
-                end
-
-                if cb.returns then
-                    local result = awn.isSubtypeOf(car, cb.returns)
-
-                    if result.holds then
-                        -- TODO luau cast.
-                        table.move(result.requiredBoundsChanges, 1, #result.requiredBoundsChanges, #requiredChanges + 1, requiredChanges :: any)
-                    else
-                        return subtypeFailure(false, nA, nB, `With '{ normalizationToString(single) }': { result.failedPath }`)
-                    end
-                end
-            end
-        else
-            local found = false
-            local failed = {}
-
-            for ica, ca in a do
-                local signature = if #a > 1 then `'{ normalizedFunctionComponentToString(ca) }'` else "It"
-
-                if #ca.parameters ~= #cb.parameters and isNever(ca.variadic) then
-                    table.insert(failed, `'{ signature }' has a differing number of parameters.`)
-                    continue
-                end
-
-                local paramsMatched = true
-                local instantiate = #ca.generics > 0
-                local nonInstantiated = normalizedFunctionComponentToString(ca)
-                local instantiationFailed = false
-
-                if instantiate then
-                    local aFn = normalizedFunctionComponentToFunctionType(ca)
-                    local bFn = normalizedFunctionComponentToFunctionType(cb)
-                    local instantiation = awn.instantiateGenericsAtCallsite(aFn, bFn, false)
-                    assert(instantiation.bounds)
-
-                    for _, free in instantiation.erroneous do
-                        local gen = instantiation.freeTypeToGeneric[free]
-                        local bound = instantiation.bounds[free]
-                        assert(bound)
-                        assert(free.Kind == "Free")
-
-                        if gen then
-                            table.insert(
-                                failed,
-                                `'{ awn.typeToString(gen) }' would have to be '{ awn.typeToString(bound.upper) }'`
-                                    .. ` while being called with '{ awn.typeToString(bound.lower) }'.`
-                            )
-                        else
-                            table.insert(
-                                failed,
-                                `Provided '{ awn.typeToString(bound.lower) }' where '{ awn.typeToString(bound.upper) }'`
-                                    .. ` was expected.`
-                            )
-                        end
-
-                        instantiationFailed = true
-                    end
-
-                    local instantiatedNorm = normalize(instantiation.result)
-                    assert(not instantiatedNorm.functions.cofinite)
-
-                    local f = instantiatedNorm.functions.items[1]
-                    assert(f)
-
-                    ca = assert(f[1])
-                    signature = `'{ normalizedFunctionComponentToString(ca) }' (instantiation of '{ nonInstantiated }')`
-                end
-
-                if instantiationFailed then
-                    continue
-                end
-
-                for i, bParam in cb.parameters do
-                    local param = ca.parameters[i] or ca.variadic
-                    local paramResult = awn.isSupertypeOf(param, bParam)
-
-                    if paramResult.holds then
-                        -- TODO luau cast.
-                        table.move(paramResult.requiredBoundsChanges, 1, #paramResult.requiredBoundsChanges, #requiredChanges + 1, requiredChanges :: any)
-                    else
-                        local paramStr = normalizationToString(assert(cb.parameters[i]))
-                        table.insert(
-                            failed,
-                            `{ signature } does not accept argument #{ i } '{ paramStr }': { paramResult.failedPath }`
-                        )
-
-                        paramsMatched = false
-                    end
-                end
-
-                if #cb.parameters == 0 then
-                    local variadicResult = awn.isSupertypeOf(ca.variadic, cb.variadic)
-
-                    if variadicResult.holds then
-                        -- TODO luau cast.
-                        table.move(variadicResult.requiredBoundsChanges, 1, #variadicResult.requiredBoundsChanges, #requiredChanges + 1, requiredChanges :: any)
-                    else
-                        local paramStr = normalizationToString(cb.variadic)
-                        table.insert(
-                            failed,
-                            `{ signature } does not accept variadics '...{ paramStr }': { variadicResult.failedPath }`
-                        )
-
-                        paramsMatched = false
-                    end
-                end
-
-                if not paramsMatched then
-                    continue
-                end
-
-                if ca.returns and cb.returns then
-                    local returnResult = awn.isSubtypeOf(ca.returns, cb.returns)
-
-                    if returnResult.holds then
-                        -- TODO luau cast.
-                        table.move(returnResult.requiredBoundsChanges, 1, #returnResult.requiredBoundsChanges, #requiredChanges + 1, requiredChanges :: any)
-                    else
-                        table.insert(
-                            failed,
-                            `{ signature } does not return '{ normalizationToString(cb.returns) }'.`
-                        )
-                        continue
-                    end
-                end
-
-                found = true
+            for i, param in cb.parameters do
+                paramStrings[i] = normalizationToString(param)
             end
 
-            if not found then
-                local paramStrings = table.create<<string>>(#cb.parameters)
+            local signature = `({ table.concat(paramStrings, ", ") }) -> { if cb.returns then normalizationToString(cb.returns) else "()" }`
 
-                for i, param in cb.parameters do
-                    paramStrings[i] = normalizationToString(param)
-                end
-
-                local signature = `({ table.concat(paramStrings, ", ") }) -> { if cb.returns then normalizationToString(cb.returns) else "()" }`
-
-                if #b > 1 then
-                    return subtypeFailure(false, nA, nB, `No compatible overload was found for #{ i } '{ signature }':\n* { table.concat(failed, "\n* ") }`)
-                else
-                    return subtypeFailure(false, nA, nB, `\n* { table.concat(failed, "\n* ") }`)
-                end
+            if #b > 1 then
+                return subtypeFailure(false, nA, nB, `No compatible overload was found for #{ i } '{ signature }':\n* { table.concat(failed, "\n* ") }`)
+            else
+                return subtypeFailure(false, nA, nB, `\n* { table.concat(failed, "\n* ") }`)
             end
         end
     end
@@ -1842,7 +1731,17 @@ local function typeToString_(ty: Type, state: ToStringState): string
                 name ..= state.freeNameCount // 25 + 1
             end
 
+            while state.names[name] do
+                state.freeNameCount += 1
+                name = `'{ string.char(state.freeNameCount % 26 + 97) }`
+
+                if state.freeNameCount > 25 then
+                    name ..= state.freeNameCount // 25 + 1
+                end
+            end
+
             state.assignedNames[tyvar] = name
+            state.names[name] = true
             state.freeNameCount += 1
 
             return name
@@ -1924,8 +1823,15 @@ local function typeToString_(ty: Type, state: ToStringState): string
             table.insert(params, `...{ typeToString_(ty.Variadic, state) }`)
         end
 
-        str ..= `({ table.concat(params, ", ") }) -> `
-        str ..= if ty.Returns then typeToString_(ty.Returns, state) else "()"
+        if #ty.Parameters == 1 and #ty.Generics == 0 then
+            state.wantParens = true
+            str ..= `{ typeToString_(assert(ty.Parameters[1]), state) } -> `
+            state.wantParens = false
+        else
+            str ..= `({ table.concat(params, ", ") }) -> `
+        end
+
+        str ..= typeToString_(ty.Returns, state)
 
         state.wantParens = wantedParens
 
@@ -2537,7 +2443,7 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
                     replacement = makeUnion(gen, lower)
                     log(`Introduced generic { typeToString(gen) } in { typeToString(replacement) } for { typeToString(ty) }`)
                 else
-                    log(`{ typeToString(ty, { HideFreeTypeBounds = true }) } will be clipped to its upper bound '{ typeToString(upper) }' even though it appears in a generic position`)
+                    log(`{ typeToString(ty) } will be clipped to its upper bound '{ typeToString(upper) }' even though it appears in a generic position`)
                     replacement = upper
                 end
             elseif polarity == "Negative" then
@@ -2574,9 +2480,10 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
             end
 
             local prevReplacement = replacement
+            local prevReplacementStr = if logInference then typeToString(prevReplacement) else nil
             replacement = removeType(simplify(replacement), ty)
 
-            log(`Replacement of { typeToString(ty) } in { state.polarity } (now { polarity }) is { typeToString(prevReplacement) }, pruned to { typeToString(replacement) }`)
+            log(`Replacement of { typeToString(ty) } in { state.polarity } (now { polarity }) is { prevReplacementStr }, pruned to { typeToString(replacement) }`)
 
             if replacement ~= ty then
                 state.substitutions[ty] = replacement
@@ -3126,11 +3033,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         if expr.Function.ReturnAnnotation then
             returns = typeAnnotationToType(expr.span, expr.Function.ReturnAnnotation)
         elseif expected and expected.Kind == "Function" then
-            if expected.Returns == nil then
-                returns = unitType
-            else
-                returns = expected.Returns
-            end
+            returns = expected.Returns
         else
             returns = interiorFreeType(state)
             table.insert(freeTypes, returns)

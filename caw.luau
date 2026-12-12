@@ -749,7 +749,6 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
             consumeArrow()
 
             local returns = parseTypeAnnotation(state)
-
             ty = {
                 Kind = "Function",
                 Generics = {},
@@ -819,12 +818,27 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
         end
 
         ty = {
-            Kind = "List",
+            Kind = "List" :: "List",
             Read = readTy,
             Write = writeTy,
         }
     else
         state.Report(`Expected annotation, got '{ tokenToString(annotation) }'.`, annotation)
+    end
+
+    -- `T -> U` shorthand for `(T) -> U`
+    local maybeArrow, consumeArrow = peekNextToken(state)
+    if maybeArrow.Type == "->" then
+        consumeArrow()
+
+        local returns = parseTypeAnnotation(state)
+        ty = {
+            Kind = "Function",
+            Generics = {},
+            Parameters = { ty },
+            Variadic = nil,
+            Returns = returns,
+        }
     end
 
     if shallow then

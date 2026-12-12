@@ -780,6 +780,14 @@ test("return lower bounds generic", function()
     ]])), "f").toBe("<T, U>(T | U, U, unknown) -> T | U")
 end)
 
+test("infer() Call pass variadic", function()
+    expectType(requireNoErrors(check([[
+        function f(g, ...)
+            g(...)
+        end
+    ]])), "f").toBe("<T, U>((...T) -> U, ...T) -> U")
+end)
+
 local function runTests(prefix: string?)
     if prefix then
         print(`Running all tests with prefix "{ prefix }".\n`)

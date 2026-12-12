@@ -1332,15 +1332,15 @@ function awn.isFunctionItemSubtypeOf(a: NormalizedFunctionItemType, b: Normalize
                             ---
 
                             By function call, we have the subtype constraint `(true -> number) & (false -> string) <: (boolean | nil) -> 'a`.
+                            `receiving` is `boolean | nil`, `allowing` is `true` for overload #1 and `false` for overload #2.
 
                             * The first overload consumes/"absorbs" `true` from `boolean | nil`, `false | nil` remains
                                 (`(boolean | nil) & ~true` = `false | nil`).
                             * The second overload absorbs `false`, so `(false | nil) & ~false` = `nil`, `nil` remains.
                             * There are no remaining overloads to consume the argument down to `never`, so we report an error when this loop exits.
                             * If the `| nil` was omitted, then we would've consumed the entirety of the argument.
-                            * The inferred return type is `number | string`.
+                            * The inferred return type is `number | string` by `receiving & allowing` being inhabited for both overloads.
                         ]]--
-
                         local missing = intersect(paramAbsorption[i] or receiving, negate(allowing))
                         paramAbsorption[i] = missing
                     end
@@ -1382,8 +1382,6 @@ function awn.isFunctionItemSubtypeOf(a: NormalizedFunctionItemType, b: Normalize
                         failed,
                         `{ signature } does not return '{ normalizationToString(cb.returns) }'.`
                     )
-
-                    found = false
                     continue
                 end
             end

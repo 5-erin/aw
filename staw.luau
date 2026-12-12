@@ -576,10 +576,10 @@ test("union() functions mirrored", function()
     ]])), "x").toBe("(true) -> string")
 end)
 
-test("error union() functions unrelated", function()
-    requireError(check([[
+test("union() functions unrelated", function()
+    expectType(requireNoErrors(check([[
         let x: simplify<((true) -> string) | ((nil) -> string)> = valuenever
-    ]]))
+    ]])), "x").toBe("((true) -> string) | ((nil) -> string)")
 end)
 
 test("error negate() generic", function()

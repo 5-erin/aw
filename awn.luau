@@ -152,11 +152,14 @@ type NormalizedFunctionComponentType = {
     read returns: NormalizedType,
 }
 
+-- Intersection of functions.
+type NormalizedFunctionItemType = { read NormalizedFunctionComponentType? }
+
 type NormalizedFunctionType = {
     -- If `true`, we start from `functions` and `items` ~~are an intersection of negations with us~~ should be empty.
-    -- If `false`, `components` are an intersection of functions.
+    -- If `false`, `items` are a union of intersections of functions.
     read cofinite: boolean,
-    read components: { read NormalizedFunctionComponentType? },
+    read items: { read NormalizedFunctionItemType? },
 }
 
 export type NormalizedType = {
@@ -426,7 +429,7 @@ local function normalizedUnknown(): NormalizedType
         numbers = true,
         strings = { cofinite = true, items = {} },
         lists = { cofinite = true, items = {} },
-        functions = { cofinite = true, components = {} },
+        functions = { cofinite = true, items = {} },
         pending = {},
     }
 end
@@ -458,11 +461,11 @@ local function isListTop(l: NormalizedListType)
 end
 
 local function isFunctionNever(f: NormalizedFunctionType)
-    return not f.cofinite and #f.components == 0
+    return not f.cofinite and #f.items == 0
 end
 
 local function isFunctionTop(f: NormalizedFunctionType)
-    return f.cofinite and #f.components == 0
+    return f.cofinite and #f.items == 0
 end
 
 local function isNever(n: NormalizedType): boolean
@@ -491,7 +494,7 @@ end
 -- The "pending" types (generics, type function instances, and free types), however, have no theoretical negation.
 local function hasNonNegatables(n: NormalizedType): boolean
     return #n.lists.items > 0
-        or #n.functions.components > 0
+        or #n.functions.items > 0
         -- TODO luau cast.
         or (next(n.pending :: any) ~= nil)
 end
@@ -512,7 +515,7 @@ local function negate(n: NormalizedType): NormalizedType
         numbers = not n.numbers,
         strings = { cofinite = not n.strings.cofinite, items = n.strings.items },
         lists = { cofinite = not n.lists.cofinite, items = {} },
-        functions = { cofinite = not n.functions.cofinite, components = {} },
+        functions = { cofinite = not n.functions.cofinite, items = {} },
         pending = {},
     }
 end
@@ -624,49 +627,37 @@ local function union(a: NormalizedType, b: NormalizedType): NormalizedType
     local functions = nil
 
     if a.functions.cofinite or b.functions.cofinite then
-        assert(#a.functions.components == 0 and #b.functions.components == 0)
-        functions = { cofinite = true, components = {} }
+        assert(#a.functions.items == 0 and #b.functions.items == 0)
+        functions = { cofinite = true, items = {} }
     else
-        local aComponents = a.functions.components
-        local bComponents = b.functions.components
+        local aItems = a.functions.items
+        local bItems = b.functions.items
 
-        local components = table.create<<NormalizedFunctionComponentType>>(#aComponents + #bComponents)
+        local items = table.create<<NormalizedFunctionItemType>>(#aItems + #bItems)
         -- TODO luau cast.
-        table.move(aComponents :: any, 1, #aComponents, 1, components)
+        table.move(aItems :: any, 1, #aItems, 1, items)
 
-        for _, bComponent in bComponents do
-            local bf = { cofinite = false, components = { bComponent } }
+        for _, bf in bItems do
             local redundant = false
-            local failed = false
 
-            for i, component in components do
-                local af = { cofinite = false, components = { component } }
-
+            for i, af in items do
                 -- If `A <: B`, then `A | B = B`.
-                if awn.isFunctionSubtypeOf(bf, af, b, a).holds then
+                if awn.isFunctionItemSubtypeOf(bf, af, b, a).holds then
                     redundant = true
                     break
-                elseif awn.isFunctionSubtypeOf(af, bf, a, b).holds then
-                    components[i] = bComponent
+                elseif awn.isFunctionItemSubtypeOf(af, bf, a, b).holds then
+                    items[i] = bf
                     redundant = true
                     break
-                else
-                    errorReport(`Cannot union unrelated discrete function types.`, missingSpan)
-                    failed = true
-                    errors = true
                 end
             end
 
-            if failed then
-                break
-            end
-
             if not redundant then
-                table.insert(components, bComponent)
+                table.insert(items, bf)
             end
         end
 
-        functions = { cofinite = false, components = components }
+        functions = { cofinite = false, items = items }
     end
 
     local pending: { [Type]: NormalizedType } = {}
@@ -781,26 +772,14 @@ local function intersect(a: NormalizedType, b: NormalizedType, inside: { [Type]:
     if a.lists.cofinite or b.lists.cofinite then
         lists = if a.lists.cofinite then b.lists else a.lists
     else
-        local items = table.clone(a.lists.items) :: { NormalizedListItemType? }
+        local items: { NormalizedListItemType } = {}
 
-        for _, bi in b.lists.items do
-            local redundant = false
-
-            for ii, i in items do
-                local r1 = awn.isListSubtypeOf(i, bi)
-                local r2 = awn.isListSubtypeOf(bi, i)
-
-                if r1.holds and #r1.requiredBoundsChanges == 0 then
-                    redundant = true
-                elseif r2.holds and #r2.requiredBoundsChanges == 0 then
-                    items[ii] = bi
-                    redundant = true
-                    break
-                end
-            end
-
-            if not redundant then
-                table.insert(items, bi)
+        for _, al in a.lists.items do
+            for _, bl in b.lists.items do
+                table.insert(items, {
+                    read = intersect(al.read, bl.read),
+                    write = union(al.write, bl.write),
+                })
             end
         end
 
@@ -815,37 +794,21 @@ local function intersect(a: NormalizedType, b: NormalizedType, inside: { [Type]:
     if a.functions.cofinite or b.functions.cofinite then
         functions = if a.functions.cofinite then b.functions else a.functions
     else
-        local aComponents = a.functions.components
-        local bComponents = b.functions.components
+        local items: { NormalizedFunctionItemType } = {}
 
-        local components = table.create<<NormalizedFunctionComponentType>>(#aComponents + #bComponents)
-        -- TODO luau cast.
-        table.move(aComponents :: any, 1, #aComponents, 1, components)
-
-        for _, bComponent in bComponents do
-            local bf = { cofinite = false, components = { bComponent } }
-            local redundant = false
-
-            for i, component in components do
-                local af = { cofinite = false, components = { component } }
-
-                -- If `A <: B`, then `A & B = A`.
-                if awn.isFunctionSubtypeOf(bf, af, b, a).holds then
-                    components[i] = bComponent
-                    redundant = true
-                    break
-                elseif awn.isFunctionSubtypeOf(af, bf, a, b).holds then
-                    redundant = true
-                    break
-                end
-            end
-
-            if not redundant then
-                table.insert(components, bComponent)
+        for _, af in a.functions.items do
+            for _, bf in b.functions.items do
+                local cs = table.create<<NormalizedFunctionComponentType>>(#bf + #af)
+                table.move(bf :: any, 1, #bf, 1, cs)
+                table.move(af :: any, 1, #af, #cs + 1, cs)
+                table.insert(items, cs)
             end
         end
 
-        functions = { cofinite = false, components = components }
+        functions = {
+            cofinite = false,
+            items = items,
+        }
     end
 
     local pending: { [Type]: NormalizedType } = {}
@@ -913,7 +876,7 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
     local numbers = false
     local strings = { cofinite = false, items = {} }
     local lists = { cofinite = false, items = {} }
-    local functions = { cofinite = false, components = {} }
+    local functions = { cofinite = false, items = {} }
     local pending: { [Type]: NormalizedType } = {}
 
     if ty.Kind == "error" then
@@ -927,7 +890,7 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
         numbers = true
         strings.cofinite = true
         lists.cofinite = true
-        functions = { cofinite = true, components = {} }
+        functions = { cofinite = true, items = {} }
 
     elseif ty.Kind == "never" then
         -- Default state.
@@ -950,7 +913,7 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
         elseif ty.Primitive == "list" then
             lists = { cofinite = true, items = {} }
         elseif ty.Primitive == "function" then
-            functions = { cofinite = true, components = {} }
+            functions = { cofinite = true, items = {} }
         else
             unreachable(ty.Primitive)
         end
@@ -978,12 +941,14 @@ local function normalize_(ty: Type, inside: { [Type]: true? }): NormalizedType
 
         functions = {
             cofinite = false,
-            components = {
+            items = {
                 {
-                    generics = ty.Generics,
-                    parameters = params,
-                    variadic = normalize_(ty.Variadic, inside),
-                    returns = normalize_(ty.Returns, inside),
+                    {
+                        generics = ty.Generics,
+                        parameters = params,
+                        variadic = normalize_(ty.Variadic, inside),
+                        returns = normalize_(ty.Returns, inside),
+                    },
                 },
             }
         }
@@ -1345,19 +1310,10 @@ local function isListSubtypeOf(a: NormalizedListItemType, b: NormalizedListItemT
     }
 end
 
-function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctionType, nA: NormalizedType, nB: NormalizedType): SubtypingResult
-    -- `((A) -> B) & ((C) -> D) & ... <: function`
-    if not a.cofinite and b.cofinite then
-        return subtypeSuccess()
-    end
-
-    if not b.cofinite and #b.components == 0 and not a.cofinite then
-        return subtypeFailure(false, nA, nB, `Unexpected function.`)
-    end
-
+function awn.isFunctionItemSubtypeOf(a: NormalizedFunctionItemType, b: NormalizedFunctionItemType, nA: NormalizedType, nB: NormalizedType): SubtypingResult
     local requiredChanges = {}
 
-    for i, cb in b.components do
+    for i, cb in b do
         local singles = nil
 
         if #cb.parameters == 1 and isNever(cb.variadic) then
@@ -1366,7 +1322,7 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
 
         if singles then
             for _, single in singles do
-                local car = intersectApplicableReturns(a.components, single)
+                local car = intersectApplicableReturns(a, single)
 
                 if not car then
                     return subtypeFailure(false, nA, nB, `No overload accepts '{ normalizationToString(single) }'.`)
@@ -1387,8 +1343,8 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
             local found = false
             local failed = {}
 
-            for ica, ca in a.components do
-                local signature = if #a.components > 1 then `'{ normalizedFunctionComponentToString(ca) }'` else "It"
+            for ica, ca in a do
+                local signature = if #a > 1 then `'{ normalizedFunctionComponentToString(ca) }'` else "It"
 
                 if #ca.parameters ~= #cb.parameters and isNever(ca.variadic) then
                     table.insert(failed, `'{ signature }' has a differing number of parameters.`)
@@ -1430,9 +1386,12 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
                     end
 
                     local instantiatedNorm = normalize(instantiation.result)
-                    assert(instantiatedNorm.functions and instantiatedNorm.functions.components and #instantiatedNorm.functions.components > 0)
+                    assert(not instantiatedNorm.functions.cofinite)
 
-                    ca = assert(instantiatedNorm.functions.components[1])
+                    local f = instantiatedNorm.functions.items[1]
+                    assert(f)
+
+                    ca = assert(f[1])
                     signature = `'{ normalizedFunctionComponentToString(ca) }' (instantiation of '{ nonInstantiated }')`
                 end
 
@@ -1495,7 +1454,6 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
                 end
 
                 found = true
-                break
             end
 
             if not found then
@@ -1507,11 +1465,72 @@ function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctio
 
                 local signature = `({ table.concat(paramStrings, ", ") }) -> { if cb.returns then normalizationToString(cb.returns) else "()" }`
 
-                if #b.components > 1 then
+                if #b > 1 then
                     return subtypeFailure(false, nA, nB, `No compatible overload was found for #{ i } '{ signature }':\n* { table.concat(failed, "\n* ") }`)
                 else
                     return subtypeFailure(false, nA, nB, `\n* { table.concat(failed, "\n* ") }`)
                 end
+            end
+        end
+    end
+
+    return subtypeSuccess(requiredChanges)
+end
+
+local function normalizedFunctionItemToNormalizedType(f: NormalizedFunctionItemType): NormalizedType
+    return {
+        errors = false,
+        units = false,
+        nils = false,
+        booleans = { hasTrue = false, hasFalse = false },
+        numbers = false,
+        strings = { cofinite = false, items = {} },
+        lists = { cofinite = false, items = {} },
+        functions = { cofinite = false, items = { f } },
+        pending = {},
+    }
+end
+
+function awn.isFunctionSubtypeOf(a: NormalizedFunctionType, b: NormalizedFunctionType, nA: NormalizedType, nB: NormalizedType): SubtypingResult
+    -- `((A) -> B) & ((C) -> D) & ... <: function`
+    if not a.cofinite and b.cofinite then
+        return subtypeSuccess()
+    end
+
+    if a.cofinite and not b.cofinite then
+        return subtypeFailure(false, nA, nB, "Unexpected `function`.")
+    end
+
+    if a.cofinite and b.cofinite then
+        return subtypeSuccess()
+    end
+
+    local requiredChanges = {}
+
+    for _, af in a.items do
+        local an = normalizedFunctionItemToNormalizedType(af)
+        local ok = false
+        local failed
+
+        for _, bf in b.items do
+            local bn = normalizedFunctionItemToNormalizedType(bf)
+            local r = awn.isFunctionItemSubtypeOf(af, bf, an, bn)
+
+            if r.holds then
+                ok = true
+                table.move(r.requiredBoundsChanges :: any, 1, #r.requiredBoundsChanges, #requiredChanges + 1, requiredChanges :: any)
+
+                break
+            end
+
+            failed = r
+        end
+
+        if not ok then
+            if failed then
+                return failed
+            else
+                return subtypeFailure(false, an, nB, "Incompatible function.")
             end
         end
     end
@@ -1676,17 +1695,12 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
         end
     end
 
-    -- `function </: ((A) -> B) & ((C) -> D) & ...`
-    if a.functions.cofinite and not b.functions.cofinite then
-        return fail("Unexpected `function`")
-    elseif not a.functions.cofinite and not b.functions.cofinite and #a.functions.components > 0 then
-        local result = awn.isFunctionSubtypeOf(a.functions, b.functions, a, b)
+    local fr = awn.isFunctionSubtypeOf(a.functions, b.functions, a, b)
 
-        if result.holds then
-            table.move(result.requiredBoundsChanges :: any, 1, #result.requiredBoundsChanges, #requiredChanges + 1, requiredChanges)
-        else
-            return result
-        end
+    if fr.holds then
+        table.move(fr.requiredBoundsChanges :: any, 1, #fr.requiredBoundsChanges, #requiredChanges + 1, requiredChanges)
+    else
+        return fr
     end
 
     for ty, upperBound in a.pending do
@@ -1850,14 +1864,17 @@ local function typeToString_(ty: Type, state: ToStringState): string
             str = ty.Primitive
         end
     elseif ty.Kind == "List" then
+        local wantedParens = state.wantParens
+        state.wantParens = false
+
         local readNorm = normalize(ty.Read)
         local writeNorm = normalize(ty.Write)
         local r = isExactly(readNorm, writeNorm)
 
-        if (r.holds and #r.requiredBoundsChanges == 0) or ty.Read == ty.Write then
+        if ty.Read == ty.Write or (r.holds and #r.requiredBoundsChanges == 0) then
             str = `\{ { typeToString_(ty.Read, state) } }`
         else
-            if isUnknown(readNorm) then
+            if isNever(readNorm) then
                 str = `\{ write { typeToString_(ty.Write, state) } }`
             elseif isNever(writeNorm) then
                 str = `\{ read { typeToString_(ty.Read, state) } }`
@@ -1865,6 +1882,9 @@ local function typeToString_(ty: Type, state: ToStringState): string
                 str = `\{ read { typeToString_(ty.Read, state) }, write { typeToString_(ty.Write, state) } }`
             end
         end
+
+        state.wantParens = wantedParens
+
     elseif ty.Kind == "Singleton" then
         if typeof(ty.Value) == "string" then
             str = `"{ ty.Value }"`
@@ -1875,6 +1895,9 @@ local function typeToString_(ty: Type, state: ToStringState): string
         str = genericTypeName(ty)
     elseif ty.Kind == "Function" then
         str = ""
+
+        local wantedParens = state.wantParens
+        state.wantParens = false
 
         if #ty.Generics > 0 then
             local gens = table.create<<string>>(#ty.Generics)
@@ -1904,7 +1927,9 @@ local function typeToString_(ty: Type, state: ToStringState): string
         str ..= `({ table.concat(params, ", ") }) -> `
         str ..= if ty.Returns then typeToString_(ty.Returns, state) else "()"
 
-        if state.wantParens then
+        state.wantParens = wantedParens
+
+        if wantedParens then
             str = `({ str })`
         end
 
@@ -2153,25 +2178,36 @@ local function normalizationToType(n: NormalizedType): Type
         end
 
         if n.functions.cofinite then
-            assert(#n.functions.components == 0)
+            assert(#n.functions.items == 0)
             table.insert(t, topFunctionType)
         else
-            local cs = table.create<<Type>>(#n.functions.components)
+            local fs = table.create<<Type>>(#n.functions.items)
 
-            for i, f in n.functions.components do
-                local params = table.create<<Type>>(#f.parameters)
+            for i, f in n.functions.items do
+                local cs = table.create<<Type>>(#f)
+                assert(#f > 0)
 
-                for i, param in f.parameters do
-                    params[i] = normalizationToType(param)
+                for ic, c in f do
+                    local params = table.create<<Type>>(#c.parameters)
+
+                    for i, param in c.parameters do
+                        params[i] = normalizationToType(param)
+                    end
+
+                    cs[ic] = functionType(c.generics, params, normalizationToType(c.variadic), normalizationToType(c.returns))
                 end
 
-                cs[i] = functionType(f.generics, params, normalizationToType(f.variadic), normalizationToType(f.returns))
+                if #cs == 1 then
+                    fs[i] = cs[1]
+                else
+                    fs[i] = intersectionType(cs)
+                end
             end
 
-            if #cs == 1 then
-                table.insert(t, cs[1])
-            elseif #cs > 1 then
-                table.insert(t, intersectionType(cs))
+            if #fs == 1 then
+                table.insert(t, fs[1])
+            elseif #fs > 1 then
+                table.insert(t, unionType(fs))
             end
         end
 

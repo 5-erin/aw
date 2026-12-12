@@ -174,7 +174,7 @@ test("error infer() BinaryOperation '=' builtins", function()
 end)
 
 test("infer() BinaryOperation '=' function parameter non-free", function()
-    expectType(requireNoErrors(check("function f(x: number) x = 1 end")), "f").toBe("(number) -> number")
+    expectType(requireNoErrors(check("function f(x: number) x = 1 end")), "f").toBe("number -> number")
 end)
 
 test("infer() BinaryOperation '=' annotated", function()
@@ -256,7 +256,7 @@ end)
 
 test("infer() Call simple overload resolution", function()
     expectType(requireNoErrors(check([[
-        let f: ((number) -> boolean) & ((string) -> number) = valuenever
+        let f: (number -> boolean) & (string -> number) = valuenever
         let x = f(1)
     ]])), "x").toBe("boolean")
 end)
@@ -277,10 +277,25 @@ end)
 
 test("infer() Call normalized overload resolution", function()
     expectType(requireNoErrors(check([[
-        let f: ((true) -> number) & ((false) -> nil) = valuenever
+        let f: (true -> number) & (false -> nil) = valuenever
         let x: boolean = true
         let y = f(x)
     ]])), "y").toBe("nil | number")
+end)
+
+test("infer() Call overlapping", function()
+    expectType(requireNoErrors(check([[
+        let f: (number -> string) & ((string | number) -> boolean) = valuenever
+        let x = f(1)
+    ]])), "x").toBe("boolean | string")
+end)
+
+test("error infer() Call overlapping leftover", function()
+    requireError(check([[
+        let f: (true -> string) & (false -> number) = valuenever
+        let x: boolean | nil = true
+        let y = f(x)
+    ]]))
 end)
 
 test("infer() IfCondition", function()
@@ -534,15 +549,12 @@ test("error isSubtypeOf() lists", function()
     ]]))
 end)
 
---[=[
--- TODO
 test("error isSubtypeOf() strings singletons missing negation", function()
     requireError(check([[
         let x: ~"hi" = nil
         let y: ~"hi" & ~"hello" = x
     ]]))
 end)
-]=]--
 
 test("error isSubtypeOf() strings singletons unexpected noncofinite", function()
     requireError(check([[
@@ -566,20 +578,20 @@ end)
 
 test("union() functions", function()
     expectType(requireNoErrors(check([[
-        let x: simplify<((boolean) -> string) | ((true) -> string)> = valuenever
-    ]])), "x").toBe("(true) -> string")
+        let x: simplify<(boolean -> string) | (true -> string)> = valuenever
+    ]])), "x").toBe("true -> string")
 end)
 
 test("union() functions mirrored", function()
     expectType(requireNoErrors(check([[
-        let x: simplify<((true) -> string) | ((boolean) -> string)> = valuenever
-    ]])), "x").toBe("(true) -> string")
+        let x: simplify<(true -> string) | (boolean -> string)> = valuenever
+    ]])), "x").toBe("true -> string")
 end)
 
 test("union() functions unrelated", function()
     expectType(requireNoErrors(check([[
-        let x: simplify<((true) -> string) | ((nil) -> string)> = valuenever
-    ]])), "x").toBe("((true) -> string) | ((nil) -> string)")
+        let x: simplify<(true -> string) | (nil -> string)> = valuenever
+    ]])), "x").toBe("(true -> string) | (nil -> string)")
 end)
 
 test("error negate() generic", function()
@@ -765,7 +777,7 @@ test("higher order function", function()
         function f(x, g)
             return g(x)
         end
-    ]])), "f").toBe("<T, U>(T, (T) -> U) -> U")
+    ]])), "f").toBe("<T, U>(T, T -> U) -> U")
 end)
 
 test("return lower bounds generic", function()
@@ -787,6 +799,26 @@ test("infer() Call pass variadic", function()
         end
     ]])), "f").toBe("<T, U>((...T) -> U, ...T) -> U")
 end)
+
+--[=[
+test("infer() Call np", function()
+    requireNoErrors(check([[
+        type Red = \"red\"
+        type Blue = \"blue\"
+        type Color = Red | Blue
+        type Coloring = Color -> Color -> boolean
+        type Uncolorable = Color -> Color -> false
+
+        type F = (Red -> Red -> false)
+            & (Red -> Blue -> false)
+            & (Blue -> Red -> false)
+            & (Blue -> Blue -> false)
+
+        let f: F = valuenever
+        let fUncolorable: Uncolorable = f
+    ]]))
+end)
+]=]--
 
 local function runTests(prefix: string?)
     if prefix then

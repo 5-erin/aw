@@ -189,17 +189,18 @@ type Coloring = (Color) -> (Color) -> (Color) -> boolean
 type Uncolorable = (Color) -> (Color) -> (Color) -> false
 
 type Line = Coloring
-  & ((Red) -> (Red) -> (Color) -> false)
-  & ((Blue) -> (Blue) -> (Color) -> false)
-  & ((Color) -> (Red) -> (Red) -> false)
-  & ((Color) -> (Blue) -> (Blue) -> false)
+    & ((Red) -> (Red) -> (Color) -> false)
+    & ((Blue) -> (Blue) -> (Color) -> false)
+    & ((Color) -> (Red) -> (Red) -> false)
+    & ((Color) -> (Blue) -> (Blue) -> false)
 
 type Triangle = Line
-  & ((Red) -> (Color) -> (Red) -> false)
-  & ((Blue) -> (Color) -> (Blue) -> false)
+    & ((Red) -> (Color) -> (Red) -> false)
+    & ((Blue) -> (Color) -> (Blue) -> false)
 
-let lineIsUncolorable: issubtypeof<Line, Uncolorable> = valuenever
-let triangleIsUncolorable: issubtypeof<Triangle, Uncolorable> = valuenever
+let triangle: Triangle = valuenever
+let lineColorable: issubtypeof<Line, Uncolorable> = false
+let triangleUncolorableCheck: Uncolorable = triangle
 ]]
 
 local programs = {

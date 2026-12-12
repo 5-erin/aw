@@ -405,6 +405,20 @@ local function removeType(haystack, needle)
     return removeType_(haystack, needle, {})
 end
 
+local function normalizedNever(): NormalizedType
+    return {
+        errors = false,
+        units = false,
+        nils = false,
+        booleans = { hasTrue = false, hasFalse = false },
+        numbers = false,
+        strings = { cofinite = false, items = {} },
+        lists = { cofinite = false, items = {} },
+        functions = { cofinite = false, items = {} },
+        pending = {},
+    }
+end
+
 local function normalizedUnknown(): NormalizedType
     return {
         errors = false,
@@ -1230,6 +1244,7 @@ function awn.isFunctionItemSubtypeOf(a: NormalizedFunctionItemType, b: Normalize
     local requiredChanges = {}
 
     for i, cb in b do
+        local paramAbsorption: { NormalizedType? } = {}
         local found = false
         local failed = {}
 
@@ -1289,39 +1304,67 @@ function awn.isFunctionItemSubtypeOf(a: NormalizedFunctionItemType, b: Normalize
                 continue
             end
 
-            for i, bParam in cb.parameters do
-                local param = ca.parameters[i] or ca.variadic
-                local paramResult = awn.isSupertypeOf(param, bParam)
+            for i, receiving in cb.parameters do
+                local allowing = ca.parameters[i] or ca.variadic
+                local paramResult = awn.isSupertypeOf(allowing, receiving)
 
                 if paramResult.holds then
                     -- TODO luau cast.
                     table.move(paramResult.requiredBoundsChanges, 1, #paramResult.requiredBoundsChanges, #requiredChanges + 1, requiredChanges :: any)
+                    paramAbsorption[i] = normalizedNever()
                 else
-                    local paramStr = normalizationToString(assert(cb.parameters[i]))
-                    table.insert(
-                        failed,
-                        `{ signature } does not accept argument #{ i } '{ paramStr }': { paramResult.failedPath }`
-                    )
+                    if hasNonNegatables(allowing) or isNever(intersect(receiving, allowing)) then
+                        local paramStr = normalizationToString(assert(cb.parameters[i]))
+                        table.insert(
+                            failed,
+                            `{ signature } does not accept argument #{ i } '{ paramStr }': { paramResult.failedPath }`
+                        )
 
-                    paramsMatched = false
+                        paramsMatched = false
+                    else
+                        --[[
+                            For example:
+
+                            ---
+                            let f: (true -> number) & (false -> string) = valuenever
+                            let x: boolean | nil = true
+                            let y = f(x)
+                            ---
+
+                            By function call, we have the subtype constraint `(true -> number) & (false -> string) <: (boolean | nil) -> 'a`.
+
+                            * The first overload consumes/"absorbs" `true` from `boolean | nil`, `false | nil` remains
+                                (`(boolean | nil) & ~true` = `false | nil`).
+                            * The second overload absorbs `false`, so `(false | nil) & ~false` = `nil`, `nil` remains.
+                            * There are no remaining overloads to consume the argument down to `never`, so we report an error when this loop exits.
+                            * If the `| nil` was omitted, then we would've consumed the entirety of the argument.
+                            * The inferred return type is `number | string`.
+                        ]]--
+
+                        local missing = intersect(paramAbsorption[i] or receiving, negate(allowing))
+                        paramAbsorption[i] = missing
+                    end
                 end
             end
 
-            if #cb.parameters == 0 then
-                local variadicResult = awn.isSupertypeOf(ca.variadic, cb.variadic)
+            if #cb.parameters < #ca.parameters then
+                table.insert(failed, `{ signature } expects at least { #ca.parameters } argument(s), but might receive { #cb.parameters }`)
+                paramsMatched = false
+            end
 
-                if variadicResult.holds then
-                    -- TODO luau cast.
-                    table.move(variadicResult.requiredBoundsChanges, 1, #variadicResult.requiredBoundsChanges, #requiredChanges + 1, requiredChanges :: any)
-                else
-                    local paramStr = normalizationToString(cb.variadic)
-                    table.insert(
-                        failed,
-                        `{ signature } does not accept variadics '...{ paramStr }': { variadicResult.failedPath }`
-                    )
+            local variadicResult = awn.isSupertypeOf(ca.variadic, cb.variadic)
 
-                    paramsMatched = false
-                end
+            if variadicResult.holds then
+                -- TODO luau cast.
+                table.move(variadicResult.requiredBoundsChanges, 1, #variadicResult.requiredBoundsChanges, #requiredChanges + 1, requiredChanges :: any)
+            else
+                local paramStr = normalizationToString(cb.variadic)
+                table.insert(
+                    failed,
+                    `{ signature } does not accept variadics '...{ paramStr }': { variadicResult.failedPath }`
+                )
+
+                paramsMatched = false
             end
 
             if not paramsMatched then
@@ -1339,11 +1382,20 @@ function awn.isFunctionItemSubtypeOf(a: NormalizedFunctionItemType, b: Normalize
                         failed,
                         `{ signature } does not return '{ normalizationToString(cb.returns) }'.`
                     )
+
+                    found = false
                     continue
                 end
             end
 
             found = true
+        end
+
+        for i, p in paramAbsorption do
+            if not isNever(p) then
+                table.insert(failed, `Function does not accept '{ normalizationToString(p) }'`)
+                found = false
+            end
         end
 
         if not found then
@@ -1823,7 +1875,7 @@ local function typeToString_(ty: Type, state: ToStringState): string
             table.insert(params, `...{ typeToString_(ty.Variadic, state) }`)
         end
 
-        if #ty.Parameters == 1 and #ty.Generics == 0 then
+        if #ty.Parameters == 1 and #ty.Generics == 0 and ty.Variadic.Kind == "never" then
             state.wantParens = true
             str ..= `{ typeToString_(assert(ty.Parameters[1]), state) } -> `
             state.wantParens = false

@@ -2955,7 +2955,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
 
     elseif expr.Type == "WriteIndex" then
         local itemsTy = expected or interiorFreeType(state)
-        local neededListType = listType(unknownType, itemsTy)
+        local neededListType = listType(neverType, itemsTy)
 
         local listTy = infer(state, expr.List, neededListType)
         local indexTy = infer(state, expr.Index, numberType)

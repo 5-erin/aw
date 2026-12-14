@@ -826,7 +826,7 @@ test("list polarity", function()
             l[1] = x
             return nil
         end
-    ]])), "f").toBe("<T>({ read unknown, write T }, T) -> nil") -- TODO: Could this be better?
+    ]])), "f").toBe("<T>({ write T }, T) -> nil")
 end)
 
 test("generics don't flow down", function()

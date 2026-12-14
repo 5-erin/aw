@@ -841,6 +841,13 @@ test("generics don't flow down", function()
     ]])), "y").toBe("number")
 end)
 
+test("do not absorb arguments across incompatible non-curried overloads", function()
+    requireError(check([[
+        let f: ((true, true) -> number) & ((false, false) -> number) = valuenever
+        let g: (boolean, boolean) -> number = f
+    ]]))
+end)
+
 local function runTests(prefix: string?)
     if prefix then
         print(`Running all tests with prefix "{ prefix }".\n`)

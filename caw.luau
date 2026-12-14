@@ -172,8 +172,8 @@ type GenericTypeAnnotation = {
 -- `[<T>](T, U, ...V) -> ()|W`.
 type FunctionTypeAnnotation = {
     read Kind: "Function",
-    read Generics: { read GenericTypeAnnotation },
-    read Parameters: { read TypeAnnotation },
+    read Generics: { read TypeAnnotation? },
+    read Parameters: { read TypeAnnotation? },
     read Variadic: TypeAnnotation?,
     read Returns: TypeAnnotation,
 }
@@ -182,7 +182,7 @@ type FunctionTypeAnnotation = {
 type AliasInstantiationTypeAnnotation = {
     read Kind: "AliasInstantiation",
     read Name: string,
-    read Arguments: { read TypeAnnotation },
+    read Arguments: { read TypeAnnotation? },
 }
 
 -- `~T`.
@@ -194,16 +194,16 @@ type NegationTypeAnnotation = {
 -- `T | U`.
 type UnionTypeAnnotation = {
     read Kind: "Union",
-    read Components: { read TypeAnnotation },
+    read Components: { read TypeAnnotation? },
 }
 
 -- `T & U`.
 type IntersectionTypeAnnotation = {
     read Kind: "Intersection",
-    read Components: { read TypeAnnotation },
+    read Components: { read TypeAnnotation? },
 }
 
-export type TypeAnnotation =
+type TypeAnnotationData = 
     | ErroneousAnnotation
     | UnitTypeAnnotation
     | ReferenceAnnotation
@@ -215,6 +215,10 @@ export type TypeAnnotation =
     | NegationTypeAnnotation
     | UnionTypeAnnotation
     | IntersectionTypeAnnotation
+
+type TypeAnnotationShared = { read span: Span }
+
+export type TypeAnnotation = TypeAnnotationData & TypeAnnotationShared
 
 type FunctionParameter = {
     read Name: string,
@@ -285,7 +289,7 @@ type ExpressionData =
         read Type: "Function",
         read Function: {
             read Name: string?,
-            read Generics: { read GenericTypeAnnotation },
+            read Generics: { read TypeAnnotation },
             read Parameters: { read FunctionParameter },
             read Variadic: FunctionVariadicParameter,
             read ReturnAnnotation: TypeAnnotation?,
@@ -582,11 +586,17 @@ end
 local parseTypeAnnotation
 local maybeCombineWithTypeOperator
 
+local function between(start: Span, stop: Span): Span
+    return { start = start.start, stop = stop.stop }
+end
+
 local function parseBinaryTypeOperator(state: ParseState, left: TypeAnnotation, opTk: Token): TypeAnnotation
+    local right = parseTypeAnnotation(state)
     local combined: TypeAnnotation = {
         -- TODO luau cast.
-        Kind = if opTk.Type == "|" then "Union" else "Intersection" :: any,
-        Components = { left, parseTypeAnnotation(state) },
+        Kind = if opTk.Type == "|" then "Union" :: "Union" else "Intersection" :: "Union",
+        Components = { left, right },
+        span = between(left.span, right.span)
     }
 
     return maybeCombineWithTypeOperator(state, combined)
@@ -597,16 +607,15 @@ function maybeCombineWithTypeOperator(state: ParseState, left: TypeAnnotation): 
 
     if maybeOperator.Type == "|" or maybeOperator.Type == "&" then
         consumeOperator()
-        -- TODO luau type error on `maybeOperator`
         return parseBinaryTypeOperator(state, left, maybeOperator)
     else
         return left
     end
 end
 
-local function parseGenericParameterList(state: ParseState): { read GenericTypeAnnotation }
+local function parseGenericParameterList(state: ParseState): { read TypeAnnotation }
     local maybeCloser, consumeCloser = peekNextToken(state)
-    local gens: { GenericTypeAnnotation } = {}
+    local gens: { TypeAnnotation } = {}
 
     while maybeCloser.Type ~= ">" do
         local gen = nextToken(state)
@@ -616,7 +625,7 @@ local function parseGenericParameterList(state: ParseState): { read GenericTypeA
             break
         end
 
-        table.insert(gens, { Kind = "Generic" :: "Generic", Name = gen.Identifier })
+        table.insert(gens, { Kind = "Generic" :: "Generic", Name = gen.Identifier, span = gen.span })
 
         consumeOptionalComma(state)
         maybeCloser, consumeCloser = peekNextToken(state)
@@ -627,8 +636,14 @@ local function parseGenericParameterList(state: ParseState): { read GenericTypeA
 end
 
 function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic: boolean?): TypeAnnotation
+    local function tya(data: TypeAnnotationData, span: Span): TypeAnnotation
+        local ty: any = data
+        ty.span = span
+        return ty
+    end
+
     local annotation = nextToken(state)
-    local ty: TypeAnnotation? = nil
+    local ty = tya({ Kind = "Error" }, annotation.span)
 
     if annotation.Type == "Identifier" then
         local maybeInstantiation, consumeOpenInstantion = peekNextToken(state)
@@ -637,7 +652,7 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
             consumeOpenInstantion()
 
             local closeInstantiation, consumeCloseInstantiation = peekNextToken(state)
-            local typeArguments: { TypeAnnotation } = {}
+            local typeArguments: { TypeAnnotation? } = {}
 
             while closeInstantiation.Type ~= ">" do
                 if closeInstantiation.Type == "EndOfFile" then
@@ -653,65 +668,69 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
 
             consumeCloseInstantiation()
 
-            ty = {
+            ty = tya({
                 Kind = "AliasInstantiation",
                 Name = annotation.Identifier,
                 Arguments = typeArguments,
-            }
+            }, between(annotation.span, closeInstantiation.span))
         else
-            ty = {
+            ty = tya({
                 Kind = "Reference",
                 Reference = annotation.Identifier,
-            }
+            }, annotation.span)
         end
     elseif annotation.Type == "Keyword" then
         if annotation.Keyword == "nil" then
-            ty = {
+            ty = tya({
                 -- TODO luau cast
                 Kind = "Reference" :: "Reference",
                 Reference = "nil",
-            }
+            }, annotation.span)
+
         elseif annotation.Keyword == "true" or annotation.Keyword == "false" then
-            ty = {
+            ty = tya({
                 Kind = "Singleton",
                 Value = annotation.Keyword == "true",
-            }
+            }, annotation.span)
+
         else
             state.Report(`Invalid annotation keyword '{ annotation.Keyword }'.`, annotation)
         end
     elseif annotation.Type == "Literal" then
         if annotation.Literal.Type == "string" or annotation.Literal.Type == "boolean" then
-            ty = {
+            ty = tya({
                 Kind = "Singleton",
                 Value = annotation.Literal.Value,
-            }
+            }, annotation.span)
+
         else
             state.Report(`{ annotation.Literal.Type } singletons are not supported.`, annotation)
         end
     elseif annotation.Type == "~" then
-        ty = {
+        ty = tya({
             Kind = "Negation",
             Negated = parseTypeAnnotation(state, true),
-        }
+        }, annotation.span)
+
     elseif annotation.Type == "<" then
         local gens = parseGenericParameterList(state)
         local next = peekNextToken(state)
         local func = parseTypeAnnotation(state)
 
         if func.Kind == "Function" then
-            ty = {
+            ty = tya({
                 Kind = "Function",
                 Generics = gens,
                 Parameters = func.Parameters,
                 Variadic = func.Variadic,
                 Returns = func.Returns,
-            }
+            }, between(annotation.span, func.span))
         else
            state.Report(`Expected function type to follow generic parameter list, got { func.Kind } instead.`, next)
         end
 
     elseif annotation.Type == "(" then
-        local params: { TypeAnnotation } = {}
+        local params: { TypeAnnotation? } = {}
         local variadic = nil
         local definitelyFunction = false
         local parens, consumeParens = peekNextToken(state)
@@ -719,7 +738,14 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
         while parens.Type ~= ")" do
             if parens.Type == "EndOfFile" or parens.Type == "->" or parens.Type == "=" then
                 state.Report(`Expected ')', got '{ tokenToString(parens) }' instead.`, parens)
-                return { Kind = "Function", Generics = {}, Parameters = params, Variadic = variadic, Returns = { Kind = "Unit" } }
+
+                return tya({
+                    Kind = "Function",
+                    Generics = {},
+                    Parameters = params,
+                    Variadic = variadic,
+                    Returns = tya({ Kind = "Unit" }, annotation.span)
+                }, between(annotation.span, parens.span))
             end
 
             if parens.Type == "..." then
@@ -750,19 +776,19 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
             consumeArrow()
 
             local returns = parseTypeAnnotation(state)
-            ty = {
+            ty = tya({
                 Kind = "Function",
                 Generics = {},
                 Parameters = params,
                 Variadic = variadic,
                 Returns = returns,
-            }
+            }, between(annotation.span, returns.span))
         -- `(T, U)` is not a valid annotation,
         elseif definitelyFunction then
             state.Report(`Expected '->' for function type, got '{ tokenToString(maybeArrow) }' instead.`, maybeArrow)
         -- ... but `(T)` is.
         else
-            ty = params[1] or { Kind = "Unit" :: "Unit" }
+            ty = params[1] or tya({ Kind = "Unit" }, annotation.span)
         end
     elseif annotation.Type == "{" then
         local readTy
@@ -818,11 +844,11 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
             state.Report(`Expected '}', got '{ tokenToString(closeCurly) }'.`, closeCurly)
         end
 
-        ty = {
-            Kind = "List" :: "List",
+        ty = tya({
+            Kind = "List",
             Read = readTy,
             Write = writeTy,
-        }
+        }, between(annotation.span, closeCurly.span))
     else
         state.Report(`Expected annotation, got '{ tokenToString(annotation) }'.`, annotation)
     end
@@ -833,19 +859,19 @@ function parseTypeAnnotation(state: ParseState, shallow: boolean?, allowVariadic
         consumeArrow()
 
         local returns = parseTypeAnnotation(state)
-        ty = {
+        ty = tya({
             Kind = "Function",
             Generics = {},
             Parameters = { ty },
             Variadic = nil,
             Returns = returns,
-        }
+        }, between(annotation.span, returns.span))
     end
 
     if shallow then
-        return ty or { Kind = "Error" }
+        return ty
     else
-        return maybeCombineWithTypeOperator(state, ty or { Kind = "Error" :: "Error" })
+        return maybeCombineWithTypeOperator(state, ty, annotation.span)
     end
 end
 
@@ -1136,7 +1162,7 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
                 return invalidExpr(state, `Expected identifier after 'type', got '{ tokenToString(name) }' instead.`)
             end
 
-            local generics: { read GenericTypeAnnotation } = {}
+            local generics: { read TypeAnnotation } = {}
             local equalsOrGenericList = nextToken(state)
 
             if equalsOrGenericList.Type == "<" then

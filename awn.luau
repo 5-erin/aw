@@ -1690,9 +1690,6 @@ local function isExactly(a: NormalizedType, b: NormalizedType): SubtypingResult
     }
 end
 
-local typeEnv: { read [string]: Type? }
-local localTypeEnv: { [string]: Type? } = {}
-
 type ToStringOptions = {
     read Alias: string?,
     read HideFreeTypeBounds: boolean?,
@@ -2242,7 +2239,7 @@ local function normalizationToType(n: NormalizedType): Type
 end
 
 -- Maps type names to types.
-typeEnv = {
+local typeEnv = {
     never = neverType,
     unknown = unknownType,
     ["nil"] = nilType,
@@ -2268,7 +2265,8 @@ local typeAssociationsOrdered = {}
 local function subtypingRelation(sub: Type, super: Type, applyBounds: boolean?): ({ Type }, { read RequiredBoundsChange })
     log(`Relation: '{ typeToString(sub) }' <: '{ typeToString(super) }'`)
 
-    sub, super = awn.reduceTypeFunctions(sub), awn.reduceTypeFunctions(super)
+    -- TODO: Need to reduce type functions without having access to the current scope, `TypeInstantiationType` should not be using names.
+    -- sub, super = awn.reduceTypeFunctions(sub), awn.reduceTypeFunctions(super)
     local result = isSubtypeOf(normalize(sub), normalize(assert(super))) -- TODO luau assert
 
     if result.holds then
@@ -2285,7 +2283,7 @@ end
 -- `subtypingRelation`, but report error if relation does not hold.
 local function constrainSubtype(state: InferenceState, span: caw.Span, sub: Type, super: Type)
     log(`{ span.start.line }:{ span.start.column }: Constraining:`)
-    sub, super = awn.reduceTypeFunctions(sub), awn.reduceTypeFunctions(super)
+    sub, super = awn.reduceTypeFunctions(state.currentScope, sub), awn.reduceTypeFunctions(state.currentScope, super)
 
     local erroneous = subtypingRelation(sub, assert(super)) -- TODO luau assert.
 
@@ -2508,7 +2506,7 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
                 end
             elseif polarity == "Negative" then
                 -- No source expression = don't report.
-                if opts.expression and isNever(normUpper) then
+                if opts.expression and isNever(normUpper) and not normUpper.errors then
                     local nameCorrected = string.upper(string.sub(name, 1, 1)) .. string.sub(name, 2, #name)
                     errorReport(`{ nameCorrected } has been reduced to never, this function is not callable with any value.`, opts.expression.span)
                 end
@@ -2629,25 +2627,66 @@ type GlobalScope = {
     read kind: "Global",
     read parent: nil,
     read bindings: { read [string]: Type? },
+    read aliases: { read [string]: Type? },
 }
 
 type BlockScope = {
     read kind: "Block",
     read parent: Scope,
     read bindings: { [string]: Type? },
+    read aliases: { [string]: Type? },
 }
 
 type FunctionScope = {
     read kind: "Function",
-    -- Root function has no parent.
-    read parent: Scope?,
+    read parent: Scope,
     read bindings: { [string]: Type? },
+    read aliases: { [string]: Type? },
     read freeTypes: { Type? },
     read variadic: Type,
     read returns: Type,
 }
 
 type Scope = GlobalScope | BlockScope | FunctionScope
+
+local function findAlias(scope: Scope, alias: string): Type?
+    local here = scope
+
+    while here do
+        local ty = here.aliases[alias]
+        if ty then
+            return ty
+        end
+
+        here = here.parent
+    end
+
+    return nil
+end
+
+local function findBinding(scope: Scope, binding: string): Type?
+    local here = scope
+
+    while here do
+        local ty = here.bindings[binding]
+        if ty then
+            return ty
+        end
+
+        here = here.parent
+    end
+
+    return nil
+end
+
+local function blockScope(parent: Scope): BlockScope
+    return {
+        kind = "Block",
+        parent = parent,
+        bindings = {},
+        aliases = {},
+    }
+end
 
 type InferenceState = {
     source: string,
@@ -2758,7 +2797,8 @@ local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBoun
     ]]
     -- assert(#instantiationResult.generics == 0)
 
-    local instantiation = awn.reduceTypeFunctions(substituteAllIn(fn, instantiationResult.substitutions, {}))
+    -- TODO: Needs to reduce type functions without knowing what the current scope is. `TypeInstantiationType` shouldn't be referring by name.
+    local instantiation = substituteAllIn(fn, instantiationResult.substitutions, {})
     log(`Instantiation: '{ typeToString(initialFn) }' ~ '{ typeToString(callsite) }' => '{ typeToString(instantiation) }'{ if #erroneous > 0 then " (**erroneous**)" else "" }\n`)
 
     return {
@@ -2769,7 +2809,7 @@ local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBoun
     }
 end
 
-local function typeAnnotationToType_(span: caw.Span, annotation: caw.TypeAnnotation): Type
+local function typeAnnotationToType_(scope: Scope, annotation: caw.TypeAnnotation): Type
     if annotation.Kind == "Error" then
         return table.clone(errorType) -- For alias names.
 
@@ -2777,11 +2817,11 @@ local function typeAnnotationToType_(span: caw.Span, annotation: caw.TypeAnnotat
         return table.clone(unitType)
 
     elseif annotation.Kind == "Reference" then
-        local ty = typeEnv[annotation.Reference] or localTypeEnv[annotation.Reference]
+        local ty = findAlias(scope, annotation.Reference)
 
         if ty then
             if typeEnvGenericParameters[ty] then
-                return errorReport(`'{ annotation.Reference }' requires type arguments.`, span)
+                return errorReport(`'{ annotation.Reference }' requires type arguments.`, annotation.span)
             else
                 if ty.Kind ~= "Generic" and ty.Kind ~= "Free" then
                     return table.clone(ty) -- For alias names.
@@ -2790,12 +2830,12 @@ local function typeAnnotationToType_(span: caw.Span, annotation: caw.TypeAnnotat
                 end
             end
         else
-            return errorReport(`Unknown type '{ annotation.Reference }'.`, span)
+            return errorReport(`Unknown type '{ annotation.Reference }'.`, annotation.span)
         end
     elseif annotation.Kind == "List" then
         return listType(
-            if annotation.Read then typeAnnotationToType_(span, annotation.Read) else unknownType,
-            if annotation.Write then typeAnnotationToType_(span, annotation.Write) else neverType
+            if annotation.Read then typeAnnotationToType_(scope, annotation.Read) else unknownType,
+            if annotation.Write then typeAnnotationToType_(scope, annotation.Write) else neverType
         )
 
     elseif annotation.Kind == "Singleton" then
@@ -2803,43 +2843,46 @@ local function typeAnnotationToType_(span: caw.Span, annotation: caw.TypeAnnotat
 
     elseif annotation.Kind == "Generic" then
         local genTy = genericType(annotation.Name)
-
-        typeEnv[annotation.Name] = genTy
         return genTy
 
     elseif annotation.Kind == "Function" then
+        local functionScope = blockScope(scope)
         local gens = table.create<<Type>>(#annotation.Generics)
 
         for i, gen in annotation.Generics do
-            gens[i] = typeAnnotationToType_(span, gen)
+            assert(gen.Kind == "Generic")
+            local genTy = typeAnnotationToType_(functionScope, gen)
+            gens[i] = genTy
+            functionScope.aliases[gen.Name] = genTy
         end
 
         local params = table.create<<Type>>(#annotation.Parameters)
-        local variadic = if annotation.Variadic then typeAnnotationToType_(span, annotation.Variadic) else neverType
+        local variadic = if annotation.Variadic then typeAnnotationToType_(functionScope, annotation.Variadic) else neverType
 
         for i, param in annotation.Parameters do
-            params[i] = typeAnnotationToType_(span, param)
+            params[i] = typeAnnotationToType_(functionScope, param)
         end
 
-        return functionType(gens, params, variadic, typeAnnotationToType_(span, annotation.Returns))
+        local returns = typeAnnotationToType_(functionScope, annotation.Returns)
+        return functionType(gens, params, variadic, returns)
 
     elseif annotation.Kind == "AliasInstantiation" then
         local arguments = table.create<<Type>>(#annotation.Arguments)
 
         for i, a in annotation.Arguments do
-            arguments[i] = typeAnnotationToType_(span, a)
+            arguments[i] = typeAnnotationToType_(scope, a)
         end
 
         return typeInstantiationType(annotation.Name, arguments)
 
     elseif annotation.Kind == "Negation" then
-        return negationType(typeAnnotationToType_(span, annotation.Negated))
+        return negationType(typeAnnotationToType_(scope, annotation.Negated))
 
     elseif annotation.Kind == "Union" then
         local components = table.create<<Type>>(#annotation.Components)
 
         for i, c in annotation.Components do
-            components[i] = typeAnnotationToType_(span, c)
+            components[i] = typeAnnotationToType_(scope, c)
         end
 
         return unionType(components)
@@ -2848,7 +2891,7 @@ local function typeAnnotationToType_(span: caw.Span, annotation: caw.TypeAnnotat
         local components = table.create<<Type>>(#annotation.Components)
 
         for i, c in annotation.Components do
-            components[i] = typeAnnotationToType_(span, c)
+            components[i] = typeAnnotationToType_(scope, c)
         end
 
         return intersectionType(components)
@@ -2858,9 +2901,9 @@ local function typeAnnotationToType_(span: caw.Span, annotation: caw.TypeAnnotat
     end
 end
 
-local function typeAnnotationToType(span: caw.Span, annotation: caw.TypeAnnotation): Type
-    local ty = typeAnnotationToType_(span, annotation)
-    return simplify(awn.reduceTypeFunctions(ty))
+local function typeAnnotationToType(scope: Scope, annotation: caw.TypeAnnotation): Type
+    local ty = typeAnnotationToType_(scope, annotation)
+    return simplify(awn.reduceTypeFunctions(scope, ty))
 end
 
 local function currentFunctionScope(state: InferenceState): FunctionScope
@@ -2883,14 +2926,6 @@ local function interiorFreeType(state: InferenceState)
     return free
 end
 
-local function blockScope(state: InferenceState): BlockScope
-    return {
-        kind = "Block",
-        parent = state.currentScope,
-        bindings = {},
-    }
-end
-
 local function infer(state: InferenceState, expr: caw.Expression, expected: Type?): Type
     if expr.Type == "Constant" then
         if expr.Constant.Type == "boolean" or expr.Constant.Type == "string" then
@@ -2900,7 +2935,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         end
 
     elseif expr.Type == "Declaration" then
-        local anno = if expr.Declaration.Annotation then typeAnnotationToType(expr.span, expr.Declaration.Annotation) else nil
+        local anno = if expr.Declaration.Annotation then typeAnnotationToType(state.currentScope, expr.Declaration.Annotation) else nil
 
         local ty = anno or expected or interiorFreeType(state)
         local value = if expr.Declaration.Value then infer(state, expr.Declaration.Value, ty) else nilType
@@ -2915,19 +2950,13 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
 
     elseif expr.Type == "Reference" then
         local name = expr.Reference
+        local ty = findBinding(state.currentScope, name)
 
-        local scope = state.currentScope
-
-        while scope do
-            local referred = scope.bindings[name]
-            if referred then
-                return referred
-            end
-
-            scope = scope.parent
+        if ty then
+            return ty
+        else
+            return errorReport(`Invalid reference '{ name }'.`, expr.span)
         end
-
-        return errorReport(`Invalid reference '{ name }'.`, expr.span)
 
     elseif expr.Type == "List" then
         local itemsTy = if expected and expected.Kind == "List" then expected.Read else interiorFreeType(state)
@@ -3059,21 +3088,34 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         local parentScope = state.currentScope
         local freeTypes: { Type? } = {}
         local bindings = {}
-        local variadic
-        local returns
+        local aliases = {}
+        local variadic = errorType
+        local returns = errorType
+
+        local functionScope = {
+            kind = "Function",
+            parent = parentScope,
+            aliases = aliases,
+            bindings = bindings,
+            freeTypes = freeTypes,
+            variadic = variadic,
+            returns = returns,
+        }
 
         local gens = table.create<<Type?>>(#expr.Function.Parameters)
 
         for _, gen in expr.Function.Generics do
-            local genTy = typeAnnotationToType(expr.span, gen)
-            typeEnv[gen.Name] = genTy
+            assert(gen.Kind == "Generic")
+
+            local genTy = typeAnnotationToType(functionScope, gen)
+            aliases[gen.Name] = genTy
             table.insert(gens, genTy)
         end
 
         local params = table.create<<Type>>(#expr.Function.Parameters)
 
         for i, param in expr.Function.Parameters do
-            local ty = if param.Annotation then typeAnnotationToType(expr.span, param.Annotation)
+            local ty = if param.Annotation then typeAnnotationToType(functionScope, param.Annotation)
                         else if expected and expected.Kind == "Function" then expected.Parameters[i] or interiorFreeType(state)
                         else interiorFreeType(state)
 
@@ -3086,29 +3128,24 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         end
 
         if expr.Function.Variadic.Present then
-            variadic = interiorFreeType(state)
+            variadic = freeType(state)
             table.insert(freeTypes, variadic)
         else
             variadic = neverType
         end
 
         if expr.Function.ReturnAnnotation then
-            returns = typeAnnotationToType(expr.span, expr.Function.ReturnAnnotation)
+            returns = typeAnnotationToType(functionScope, expr.Function.ReturnAnnotation)
+
         elseif expected and expected.Kind == "Function" then
             returns = expected.Returns
         else
-            returns = interiorFreeType(state)
+            returns = freeType()
             table.insert(freeTypes, returns)
         end
 
-        local functionScope = {
-            kind = "Function",
-            parent = parentScope,
-            bindings = bindings,
-            freeTypes = freeTypes,
-            variadic = variadic,
-            returns = returns,
-        }
+        functionScope.variadic = variadic
+        functionScope.returns = returns
         state.currentScope = functionScope
 
         local fnTy = functionType(gens, params, variadic, returns)
@@ -3240,7 +3277,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
 
     elseif expr.Type == "IfCondition" then -- TODO luau cast?
         local parentScope = state.currentScope
-        state.currentScope = blockScope(state)
+        state.currentScope = blockScope(state.currentScope)
 
         infer(state, expr.Condition)
 
@@ -3280,10 +3317,11 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         return numberType
 
     elseif expr.Type == "TypeAliasDeclaration" then
-        if typeEnv[expr.Name] or localTypeEnv[expr.Name] then
+        if findAlias(state.currentScope, expr.Name) then
             return errorReport(`Cannot re-define type '{ expr.Name }'.`, expr.span)
         end
 
+        local typeScope = blockScope(state.currentScope)
         local gens = nil
 
         if #expr.Generics > 0 then
@@ -3292,27 +3330,20 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             for i, gen in expr.Generics do
                 assert(gen.Kind == "Generic")
 
-                local genTy = typeAnnotationToType(expr.span, gen)
+                local genTy = typeAnnotationToType(state.currentScope, gen)
                 gens[i] = genTy
-                localTypeEnv[gen.Name] = genTy
+                typeScope.aliases[gen.Name] = genTy
             end
         end
 
-        local ty = typeAnnotationToType(expr.span, expr.Value)
+        local ty = typeAnnotationToType(typeScope, expr.Value)
         typeEnvGenericParameters[ty] = gens
         ty.alias = expr.Name
+        state.currentScope.aliases[expr.Name] = ty
 
-        if gens then
-            for _, genTy in gens do
-                assert(genTy.Kind == "Generic")
-                localTypeEnv[assert(genTy.Name)] = nil
-            end
-        end
-
-        localTypeEnv[expr.Name] = ty
         table.insert(typeEnvOrdered, expr.Name)
-
         return errorType
+
     elseif expr.Type == "InvalidSyntax" then
         return errorType
     else
@@ -3456,7 +3487,7 @@ local typeFunctions: { [string]: TypeFunction? } = {
     },
 }
 
-local function reduceTypeFunctions(ty: Type): Type
+local function reduceTypeFunctions(scope: Scope, ty: Type): Type
     local inited: Type
 
     if ty.Kind == "error" or ty.Kind == "never" or ty.Kind == "unknown"
@@ -3468,13 +3499,13 @@ local function reduceTypeFunctions(ty: Type): Type
         log(`Trying to reduce '{ typeToString(ty) }'`)
 
         local typeFunction = typeFunctions[ty.Name]
-        local aliasing = typeEnv[ty.Name] or localTypeEnv[ty.Name]
+        local aliasing = findAlias(scope, ty.Name)
 
         if typeFunction then
             local arguments = table.create<<Type>>(#ty.Arguments)
 
             for i, argument in ty.Arguments do
-                argument = reduceTypeFunctions(argument)
+                argument = reduceTypeFunctions(scope, argument)
                 arguments[i] = argument
 
                 if stick(typeFunction, ty, argument) then
@@ -3508,7 +3539,7 @@ local function reduceTypeFunctions(ty: Type): Type
                     end
 
                     inited = substituteAllIn(aliasing, substitutions, {})
-                    inited = reduceTypeFunctions(inited)
+                    inited = reduceTypeFunctions(scope, inited)
                 else
                     inited = errorReport(`'{ ty.Name }' expects { #generics } type argument(s), but { #ty.Arguments } were given.`, missingSpan)
                 end
@@ -3519,13 +3550,13 @@ local function reduceTypeFunctions(ty: Type): Type
             inited = errorReport(`Invalid type function '{ ty.Name }'.`, missingSpan)
         end
     elseif ty.Kind == "Negation" then
-        inited = negationType(reduceTypeFunctions(ty.Negated))
+        inited = negationType(reduceTypeFunctions(scope, ty.Negated))
 
     elseif ty.Kind == "Union" then
         local components = table.create<<Type>>(#ty.Components)
 
         for i, c in ty.Components do
-            components[i] = reduceTypeFunctions(c)
+            components[i] = reduceTypeFunctions(scope, c)
         end
 
         inited = unionType(components)
@@ -3534,26 +3565,26 @@ local function reduceTypeFunctions(ty: Type): Type
         local components = table.create<<Type>>(#ty.Components)
 
         for i, c in ty.Components do
-            components[i] = reduceTypeFunctions(c)
+            components[i] = reduceTypeFunctions(scope, c)
         end
 
         inited = intersectionType(components)
 
     elseif ty.Kind == "List" then
-        inited = listType(reduceTypeFunctions(ty.Read), reduceTypeFunctions(ty.Write))
+        inited = listType(reduceTypeFunctions(scope, ty.Read), reduceTypeFunctions(scope, ty.Write))
 
     elseif ty.Kind == "Function" then
         local params = table.create<<Type>>(#ty.Parameters)
 
         for i, param in ty.Parameters do
-            params[i] = reduceTypeFunctions(param)
+            params[i] = reduceTypeFunctions(scope, param)
         end
 
         inited = functionType(
             ty.Generics,
             params,
-            reduceTypeFunctions(ty.Variadic),
-            reduceTypeFunctions(ty.Returns)
+            reduceTypeFunctions(scope, ty.Variadic),
+            reduceTypeFunctions(scope, ty.Returns)
         )
     else
         unreachable(ty.Kind)
@@ -3585,14 +3616,19 @@ local function dumpResults(state: InferenceState)
     for _, k in typeAssociationsOrdered do
         local t = state.currentScope.bindings[k]
         if t then
-            print(`{ k }: { t.alias or typeToString(reduceTypeFunctions(t)) }`)
+            print(`{ k }: { t.alias or typeToString(reduceTypeFunctions(state.currentScope, t)) }`)
         end
     end
 
     print("")
 
     for _, k in typeEnvOrdered do
-        local a = assert(localTypeEnv[k])
+        local a = state.currentScope[k]
+
+        if not a then
+            continue
+        end
+
         local gens = typeEnvGenericParameters[a]
         local gensString = ""
 
@@ -3606,7 +3642,7 @@ local function dumpResults(state: InferenceState)
             gensString = `<{ table.concat(gensStr, ", ") }>`
         end
 
-        print(`type { k }{ gensString } = { typeToString(simplify(reduceTypeFunctions(a)), { Alias = k }) }`)
+        print(`type { k }{ gensString } = { typeToString(simplify(reduceTypeFunctions(state.currentScope, a)), { Alias = k }) }`)
     end
 
     print("")
@@ -3619,7 +3655,6 @@ export type SolverResult = {
 }
 
 function awn.run(source: string, block: caw.Block, options: { read LogInference: boolean, read DumpResults: boolean? }): SolverResult
-    localTypeEnv = {}
     table.clear(typeEnvOrdered)
     typeErrors = {}
 
@@ -3633,9 +3668,11 @@ function awn.run(source: string, block: caw.Block, options: { read LogInference:
             parent = {
                 kind = "Global",
                 bindings = typeAssociations,
+                aliases = typeEnv,
             },
 
             bindings = {},
+            aliases = {},
             variadic = neverType, -- Top-level scope receives no arguments.
             returns = unitType,   -- Top-level scope should not return anything.
             freeTypes = {},
@@ -3685,7 +3722,7 @@ function awn.run(source: string, block: caw.Block, options: { read LogInference:
 
     return {
         typeErrors = typeErrors,
-        localTypeEnv = localTypeEnv,
+        localTypeEnv = state.currentScope.aliases,
         localTypeAssociations = state.currentScope.bindings,
     }
 end

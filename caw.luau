@@ -1863,7 +1863,7 @@ local function evaluate(expr: Expression): Value
         return value
 
     elseif expr.Type == "TypeAliasDeclaration" then
-        return nilValue()
+        return unitValue()
     else
         unreachable(expr.Type)
         error(`Unreachable.`)

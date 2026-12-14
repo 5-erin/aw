@@ -53,7 +53,15 @@ type GenericType = {
 -- or are type functions.
 type TypeInstantiationType = {
     read Kind: "TypeInstantiation",
-    read Name: string,
+    read Subject:
+        | {
+            read Kind: "BuiltInTypeFunction",
+            read Name: string,
+          }
+        | {
+            read Kind: "TypeAlias",
+            read Target: Type,
+          },
     read Arguments: { read Type? },
 }
 
@@ -225,10 +233,10 @@ local function genericType(name: string?)
     }
 end
 
-local function typeInstantiationType(name: string, arguments: { read Type })
+local function typeInstantiationType(subject, arguments: { read Type })
     return makeType{
         Kind = "TypeInstantiation",
-        Name = name,
+        Subject = subject,
         Arguments = arguments,
     }
 end
@@ -1886,13 +1894,29 @@ local function typeToString_(ty: Type, state: ToStringState): string
         end
 
     elseif ty.Kind == "TypeInstantiation" then
+        local subject = ""
+
+        if ty.Subject.Kind == "BuiltInTypeFunction" then
+            subject = ty.Subject.Name
+
+        elseif ty.Subject.Kind == "TypeAlias" then
+            local wantedParens = state.wantParens
+            state.wantParens = true
+
+            subject = ty.Subject.Target.alias or typeToString_(ty.Subject.Target, state)
+
+            state.wantParens = wantedParens
+        else
+            unreachable(ty.Subject.Kind)
+        end
+
         local arguments = table.create<<string>>(#ty.Arguments)
 
         for i, a in ty.Arguments do
             arguments[i] = typeToString_(a, state)
         end
 
-        str = `{ ty.Name }<{ table.concat(arguments, ", ") }>`
+        str = `{ subject }<{ table.concat(arguments, ", ") }>`
 
     elseif ty.Kind == "Negation" then
         local wantedParens = state.wantParens
@@ -2091,7 +2115,7 @@ local function normalizationToType(n: NormalizedType): Type
             local singles = keysOf(n.strings.items)
             table.sort(singles)
 
-            for s, _ in n.strings.items do
+            for _, s in singles do
                 local sty = singletonType(s)
 
                 if n.strings.cofinite then
@@ -2165,6 +2189,7 @@ local function normalizationToType(n: NormalizedType): Type
 
         if next(n.pending :: any) ~= nil then
             local pends = {}
+            local already = {}
             local pendsOrdered = keysOf(n.pending)
 
             table.sort(pendsOrdered, function(a: Type, b: Type)
@@ -2173,16 +2198,12 @@ local function normalizationToType(n: NormalizedType): Type
 
                 if a.Kind == "Generic" then
                     as = a.Name or ""
-                elseif a.Kind == "TypeInstantiation" then
-                    as = a.Name
                 elseif a.Kind == "Free" then
                     as = a.Id
                 end
 
                 if b.Kind == "Generic" then
                     bs = b.Name or ""
-                elseif b.Kind == "TypeInstantiation" then
-                    bs = b.Name
                 elseif b.Kind == "Free" then
                     bs = b.Id
                 end
@@ -2191,7 +2212,12 @@ local function normalizationToType(n: NormalizedType): Type
                     -- TODO luau cast.
                     return as < bs :: any
                 else
-                    return false
+                    if already[bs] then
+                        return true
+                    else
+                        already[bs] = true
+                        return false
+                    end
                 end
             end)
 
@@ -2265,8 +2291,7 @@ local typeAssociationsOrdered = {}
 local function subtypingRelation(sub: Type, super: Type, applyBounds: boolean?): ({ Type }, { read RequiredBoundsChange })
     log(`Relation: '{ typeToString(sub) }' <: '{ typeToString(super) }'`)
 
-    -- TODO: Need to reduce type functions without having access to the current scope, `TypeInstantiationType` should not be using names.
-    -- sub, super = awn.reduceTypeFunctions(sub), awn.reduceTypeFunctions(super)
+    sub, super = awn.reduceTypeFunctions(sub), awn.reduceTypeFunctions(super)
     local result = isSubtypeOf(normalize(sub), normalize(assert(super))) -- TODO luau assert
 
     if result.holds then
@@ -2283,7 +2308,7 @@ end
 -- `subtypingRelation`, but report error if relation does not hold.
 local function constrainSubtype(state: InferenceState, span: caw.Span, sub: Type, super: Type)
     log(`{ span.start.line }:{ span.start.column }: Constraining:`)
-    sub, super = awn.reduceTypeFunctions(state.currentScope, sub), awn.reduceTypeFunctions(state.currentScope, super)
+    sub, super = awn.reduceTypeFunctions(sub), awn.reduceTypeFunctions(super)
 
     local erroneous = subtypingRelation(sub, assert(super)) -- TODO luau assert.
 
@@ -2382,7 +2407,7 @@ local function substituteAllIn_(ty: Type, state: SubstitutionState): Type
             arguments[i] = substituteAllIn_(a, state)
         end
 
-        replacement = typeInstantiationType(ty.Name, arguments)
+        replacement = typeInstantiationType(ty.Subject, arguments)
     else
         unreachable(ty.Kind)
         error(`Unreachable.`)
@@ -2580,22 +2605,10 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
         end
     elseif ty.Kind == "Negation" then
         gatherFreeTypeSubstitutions_(state, ty.Negated, `negation of { name }`)
-    elseif ty.Kind == "TypeInstantiation" then
-        local prevPolarity = state.polarity
 
-        state.polarity = "Positive"
-        for i, argument in ty.Arguments do
-            gatherFreeTypeSubstitutions_(state, argument, `argument #{ i } of { name }`)
-        end
-
-        state.polarity = "Negative"
-        for i, argument in ty.Arguments do
-            gatherFreeTypeSubstitutions_(state, argument, `argument #{ i } of { name }`)
-        end
-
-        state.polarity = prevPolarity
     elseif ty.Kind == "unknown" or ty.Kind == "never" or ty.Kind == "error" or ty.Kind == "Unit"
         or ty.Kind == "Primitive" or ty.Kind == "Generic" or ty.Kind == "Singleton"
+        or ty.Kind == "TypeInstantiation"
     then
         -- Nothing.
     else
@@ -2798,7 +2811,7 @@ local function instantiateGenericsAtCallsite(fn: Type, callsite: Type, applyBoun
     -- assert(#instantiationResult.generics == 0)
 
     -- TODO: Needs to reduce type functions without knowing what the current scope is. `TypeInstantiationType` shouldn't be referring by name.
-    local instantiation = substituteAllIn(fn, instantiationResult.substitutions, {})
+    local instantiation = awn.reduceTypeFunctions(substituteAllIn(fn, instantiationResult.substitutions, {}))
     log(`Instantiation: '{ typeToString(initialFn) }' ~ '{ typeToString(callsite) }' => '{ typeToString(instantiation) }'{ if #erroneous > 0 then " (**erroneous**)" else "" }\n`)
 
     return {
@@ -2873,7 +2886,13 @@ local function typeAnnotationToType_(scope: Scope, annotation: caw.TypeAnnotatio
             arguments[i] = typeAnnotationToType_(scope, a)
         end
 
-        return typeInstantiationType(annotation.Name, arguments)
+        local target = findAlias(scope, annotation.Name)
+
+        if target then
+            return typeInstantiationType({ Kind = "TypeAlias", Target = target }, arguments)
+        else
+            return typeInstantiationType({ Kind = "BuiltInTypeFunction", Name = annotation.Name }, arguments)
+        end
 
     elseif annotation.Kind == "Negation" then
         return negationType(typeAnnotationToType_(scope, annotation.Negated))
@@ -2903,7 +2922,7 @@ end
 
 local function typeAnnotationToType(scope: Scope, annotation: caw.TypeAnnotation): Type
     local ty = typeAnnotationToType_(scope, annotation)
-    return simplify(awn.reduceTypeFunctions(scope, ty))
+    return simplify(awn.reduceTypeFunctions(ty))
 end
 
 local function currentFunctionScope(state: InferenceState): FunctionScope
@@ -3342,7 +3361,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         state.currentScope.aliases[expr.Name] = ty
 
         table.insert(typeEnvOrdered, expr.Name)
-        return errorType
+        return unitType
 
     elseif expr.Type == "InvalidSyntax" then
         return errorType
@@ -3404,7 +3423,7 @@ end
 
 type TypeFunction = {
     read canReduceGenerics: boolean,
-    read tryReduce: ({ read Type }) -> ReductionResult,
+    read tryReduce: ({ read Type? }) -> ReductionResult,
 }
 
 -- local typeFunctionsStuckOnTypeFunctions: { [Type]: { Type } } = {}
@@ -3427,13 +3446,15 @@ local function stick(typeFunction: TypeFunction, me: Type, ty: Type): Stuck | fa
     end
 end
 
-local function issubtypeof_TypeFunction(arguments: { read Type }): ReductionResult
+local function issubtypeof_TypeFunction(arguments: { read Type? }): ReductionResult
     if #arguments ~= 2 then
         return fail(`Expected exactly 2 type arguments, got { #arguments } instead.`)
     end
 
     local a = arguments[1]
     local b = arguments[2]
+    assert(a)
+    assert(b)
 
     local na = normalize(a)
     local nb = normalize(b)
@@ -3441,15 +3462,18 @@ local function issubtypeof_TypeFunction(arguments: { read Type }): ReductionResu
     return ok(singletonType(isSubtypeOf(na, nb).holds))
 end
 
-local function items_TypeFunction(arguments: { read Type }): ReductionResult
+local function items_TypeFunction(arguments: { read Type? }): ReductionResult
     if #arguments ~= 1 then
         return fail(`Expected exactly 1 type argument, got { #arguments } instead.`)
     end
 
-    local norm = normalize(arguments[1])
+    local list = arguments[1]
+    assert(list)
+
+    local norm = normalize(list)
 
     if not isSubtypeOf(norm, normalize(topListType)).holds then
-        return fail(`Expected list type, got '{ typeToString(arguments[1]) }'.`)
+        return fail(`Expected list type, got '{ typeToString(list) }'.`)
     end
 
     if norm.lists.cofinite then
@@ -3457,19 +3481,29 @@ local function items_TypeFunction(arguments: { read Type }): ReductionResult
     else
         local itemsTy = freeType()
         local extractTy = listType(itemsTy, neverType)
-        subtypingRelation(arguments[1], extractTy)
+        subtypingRelation(list, extractTy)
 
-        assert(itemsTy.Kind == "Free")
-        return ok(simplify(itemsTy.LowerBound))
+        local result = gatherFreeTypeSubstitutions(
+            {
+                freeTypes = { itemsTy },
+                polarity = "Positive",
+                alwaysConcretize = false,
+            },
+            extractTy,
+            "items<>"
+        )
+
+        itemsTy = substituteAllIn(itemsTy, result.substitutions)
+        return ok(itemsTy)
     end
 end
 
-local function simplify_TypeFunction(arguments: { read Type }): ReductionResult
+local function simplify_TypeFunction(arguments: { read Type? }): ReductionResult
     if #arguments ~= 1 then
         return fail(`Expected exactly 1 type argument, got { #arguments } instead.`)
     end
 
-    return ok(awn.simplify(arguments[1]))
+    return ok(awn.simplify(assert(arguments[1])))
 end
 
 local typeFunctions: { [string]: TypeFunction? } = {
@@ -3487,7 +3521,7 @@ local typeFunctions: { [string]: TypeFunction? } = {
     },
 }
 
-local function reduceTypeFunctions(scope: Scope, ty: Type): Type
+local function reduceTypeFunctions(ty: Type): Type
     local inited: Type
 
     if ty.Kind == "error" or ty.Kind == "never" or ty.Kind == "unknown"
@@ -3498,14 +3532,13 @@ local function reduceTypeFunctions(scope: Scope, ty: Type): Type
     elseif ty.Kind == "TypeInstantiation" then
         log(`Trying to reduce '{ typeToString(ty) }'`)
 
-        local typeFunction = typeFunctions[ty.Name]
-        local aliasing = findAlias(scope, ty.Name)
+        local typeFunction = if ty.Subject.Kind == "BuiltInTypeFunction" then typeFunctions[ty.Subject.Name] else nil
 
-        if typeFunction then
+        if ty.Subject.Kind == "BuiltInTypeFunction" and typeFunction then
             local arguments = table.create<<Type>>(#ty.Arguments)
 
             for i, argument in ty.Arguments do
-                argument = reduceTypeFunctions(scope, argument)
+                argument = reduceTypeFunctions(argument)
                 arguments[i] = argument
 
                 if stick(typeFunction, ty, argument) then
@@ -3527,7 +3560,8 @@ local function reduceTypeFunctions(scope: Scope, ty: Type): Type
             else
                 unreachable(result.kind)
             end
-        elseif aliasing then
+        elseif ty.Subject.Kind == "TypeAlias" then
+            local aliasing = ty.Subject.Target
             local generics = typeEnvGenericParameters[aliasing]
 
             if generics then
@@ -3539,24 +3573,24 @@ local function reduceTypeFunctions(scope: Scope, ty: Type): Type
                     end
 
                     inited = substituteAllIn(aliasing, substitutions, {})
-                    inited = reduceTypeFunctions(scope, inited)
+                    inited = reduceTypeFunctions(inited)
                 else
-                    inited = errorReport(`'{ ty.Name }' expects { #generics } type argument(s), but { #ty.Arguments } were given.`, missingSpan)
+                    inited = errorReport(`'{ aliasing.alias }' expects { #generics } type argument(s), but { #ty.Arguments } were given.`, missingSpan)
                 end
             else
-                inited = errorReport(`'{ ty.Name }' does not accept type arguments.`, missingSpan)
+                inited = errorReport(`'{ aliasing.alias }' does not accept type arguments.`, missingSpan)
             end
         else
-            inited = errorReport(`Invalid type function '{ ty.Name }'.`, missingSpan)
+            inited = errorReport(`Invalid type function '{ ty.Subject.Name }'.`, missingSpan)
         end
     elseif ty.Kind == "Negation" then
-        inited = negationType(reduceTypeFunctions(scope, ty.Negated))
+        inited = negationType(reduceTypeFunctions(ty.Negated))
 
     elseif ty.Kind == "Union" then
         local components = table.create<<Type>>(#ty.Components)
 
         for i, c in ty.Components do
-            components[i] = reduceTypeFunctions(scope, c)
+            components[i] = reduceTypeFunctions(c)
         end
 
         inited = unionType(components)
@@ -3565,26 +3599,26 @@ local function reduceTypeFunctions(scope: Scope, ty: Type): Type
         local components = table.create<<Type>>(#ty.Components)
 
         for i, c in ty.Components do
-            components[i] = reduceTypeFunctions(scope, c)
+            components[i] = reduceTypeFunctions(c)
         end
 
         inited = intersectionType(components)
 
     elseif ty.Kind == "List" then
-        inited = listType(reduceTypeFunctions(scope, ty.Read), reduceTypeFunctions(scope, ty.Write))
+        inited = listType(reduceTypeFunctions(ty.Read), reduceTypeFunctions(ty.Write))
 
     elseif ty.Kind == "Function" then
         local params = table.create<<Type>>(#ty.Parameters)
 
         for i, param in ty.Parameters do
-            params[i] = reduceTypeFunctions(scope, param)
+            params[i] = reduceTypeFunctions(param)
         end
 
         inited = functionType(
             ty.Generics,
             params,
-            reduceTypeFunctions(scope, ty.Variadic),
-            reduceTypeFunctions(scope, ty.Returns)
+            reduceTypeFunctions(ty.Variadic),
+            reduceTypeFunctions(ty.Returns)
         )
     else
         unreachable(ty.Kind)
@@ -3616,7 +3650,7 @@ local function dumpResults(state: InferenceState)
     for _, k in typeAssociationsOrdered do
         local t = state.currentScope.bindings[k]
         if t then
-            print(`{ k }: { t.alias or typeToString(reduceTypeFunctions(state.currentScope, t)) }`)
+            print(`{ k }: { t.alias or typeToString(t) }`)
         end
     end
 
@@ -3642,7 +3676,7 @@ local function dumpResults(state: InferenceState)
             gensString = `<{ table.concat(gensStr, ", ") }>`
         end
 
-        print(`type { k }{ gensString } = { typeToString(simplify(reduceTypeFunctions(state.currentScope, a)), { Alias = k }) }`)
+        print(`type { k }{ gensString } = { typeToString(a) }`)
     end
 
     print("")

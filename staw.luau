@@ -37,7 +37,7 @@ local function check(source): CheckResult
     -- TODO luau cast.
     table.move(parse.errors :: any, 1, #parse.errors, 1, errors)
 
-    local solverResult = awn.run(source, parse.expressions, { LogInference = false })
+    local solverResult = awn.run(source, parse.root, { LogInference = false })
     table.move(solverResult.typeErrors :: any, 1, #solverResult.typeErrors, #errors + 1, errors)
 
     return {
@@ -144,7 +144,7 @@ end)
 test("error infer() ReadIndex bounds", function()
     requireError(
         check("let x = { true } let y: number = x[1]"),
-        "Type error: Expected this to be 'number', but got 'true'."
+        "Type error: Expected this to be 'number', but got 'true': Unexpected `true`."
     )
 end)
 
@@ -819,6 +819,27 @@ test("infer() Call np", function()
     ]]))
 end)
 ]=]--
+
+test("list polarity", function()
+    expectType(requireNoErrors(check([[
+        function f(l, x)
+            l[1] = x
+            return nil
+        end
+    ]])), "f").toBe("<T>({ read unknown, write T }, T) -> nil") -- TODO: Could this be better?
+end)
+
+test("generics don't flow down", function()
+    expectType(requireNoErrors(check([[
+        function doWith<T>(f: T -> T, x: T)
+            f(x)
+        end
+
+        let y = doWith(function(x) -- `x` should be a free type here, not `T`.
+            x + 1
+        end, 1)
+    ]])), "y").toBe("number")
+end)
 
 local function runTests(prefix: string?)
     if prefix then

@@ -319,8 +319,8 @@ type ExpressionData =
     | {
         read Type: "IfCondition",
         read Condition: Expression,
-        read IfBody: { read Expression },
-        read ElseBody: { read Expression }?,
+        read IfBody: Block,
+        read ElseBody: Block?,
       }
     -- `type x = T`.
     | {
@@ -335,6 +335,7 @@ type ExpressionData =
       }
 
 export type Expression = ExpressionData & { span: Span }
+export type Block = { read Expression }
 
 export type Diagnostic = {
     read message: string,
@@ -343,7 +344,7 @@ export type Diagnostic = {
 
 export type ParseResult = {
     read errors: { read Diagnostic },
-    read expressions: { read Expression }
+    read root: Block,
 }
 
 local keywords: { read [string]: Keyword? } = {
@@ -1378,18 +1379,18 @@ function caw.parse(program: string): ParseResult
     }
 
     -- TODO luau extraneous annotation
-    local exprs: { Expression } = {}
+    local root: { Expression } = {}
     local tk = peekNextToken(state)
 
     while tk.Type ~= "EndOfFile" do
         local expr = parseExpression(state)
         assert(expr)
 
-        table.insert(exprs, expr)
+        table.insert(root, expr)
         tk = peekNextToken(state)
     end
 
-    return { errors = errors, expressions = exprs }
+    return { errors = errors, root = root }
 end
 
 local function makeLuauFuncValue(fn: ({ Value }) -> Value): Value
@@ -1531,7 +1532,7 @@ local function evaluate(expr: Expression): Value
         local name = expr.Declaration.Name
 
         local v = if expr.Declaration.Value then evaluate(expr.Declaration.Value) else nilValue()
-        scopes[#scopes][name] = v or nilValue()
+        scopes[#scopes][name] = v
 
         return v
 
@@ -1625,8 +1626,8 @@ local function evaluate(expr: Expression): Value
         error(`Unreachable.`)
 
     elseif expr.Type == "BinaryOperation" then
-        local leftEval = evaluate(expr.Left) or nilValue()
-        local rightEval = evaluate(expr.Right) or nilValue()
+        local leftEval = evaluate(expr.Left)
+        local rightEval = evaluate(expr.Right)
 
         if expr.Operator == "==" or expr.Operator == "~=" or expr.Operator == ">" or expr.Operator == ">="
             or expr.Operator == "<" or expr.Operator == "<="
@@ -1724,7 +1725,7 @@ local function evaluate(expr: Expression): Value
             end
         end
     elseif expr.Type == "UnaryOperation" then
-        local operandEval = evaluate(expr.Operand) or nilValue()
+        local operandEval = evaluate(expr.Operand)
 
         if expr.Operator == "-" then
             if operandEval.Type ~= "number" then
@@ -1790,7 +1791,7 @@ local function evaluate(expr: Expression): Value
 
     elseif expr.Type == "VariadicSelection" then
         local varargs = callFrames[#callFrames].VariadicArguments
-        local index = evaluate(expr.Selection) or nilValue()
+        local index = evaluate(expr.Selection)
         assert(index.Type == "number", `Variadic selection was expected to be a number, got { index.Type }.`)
 
         return varargs[index.Value] or nilValue()
@@ -1802,39 +1803,39 @@ local function evaluate(expr: Expression): Value
     elseif expr.Type == "IfCondition" then
         table.insert(scopes, {})
         local conditionResult = evaluate(expr.Condition)
+        local evalResult = unitValue()
 
-        if conditionResult.Type ~= "boolean" then
-            fail(`Expected boolean for condition, got { conditionResult.Type }.`)
-            error(`Unreachable.`)
-        end
+        if conditionResult.Value then
+            evalResult = runUnprotected(expr.IfBody)
 
-        if conditionResult.Value == true then
-            conditionResult = runUnprotected(expr.IfBody)
         elseif expr.ElseBody then
-            conditionResult = runUnprotected(expr.ElseBody)
+            evalResult = runUnprotected(expr.ElseBody)
         end
 
         table.remove(scopes)
-        return conditionResult
+        return evalResult
+
     elseif expr.Type == "ReadIndex" then
-        local list = evaluate(expr.List) or nilValue()
+        local list = evaluate(expr.List)
         assert(list.Type == "list", `Expected a list as the indexed value, got { list.Type }.`)
 
-        local index = evaluate(expr.Index) or nilValue()
+        local index = evaluate(expr.Index)
         assert(index.Type == "number", `Expected a number as the index value, got { index.Type }.`)
 
         return list.Value[index.Value]
+
     elseif expr.Type == "WriteIndex" then
-        local list = evaluate(expr.List) or nilValue()
+        local list = evaluate(expr.List)
         assert(list.Type == "list", `Expected a list as the indexed value, got { list.Type }.`)
 
-        local index = evaluate(expr.Index) or nilValue()
+        local index = evaluate(expr.Index)
         assert(index.Type == "number", `Expected a number as the index value, got { index.Type }.`)
 
-        local value = evaluate(expr.Value) or nilValue()
+        local value = evaluate(expr.Value)
         list.Value[index.Value] = value
 
         return value
+
     elseif expr.Type == "TypeAliasDeclaration" then
         return nilValue()
     else
@@ -1843,10 +1844,10 @@ local function evaluate(expr: Expression): Value
     end
 end
 
-function runUnprotected(exprs: { read Expression }): Value
+function runUnprotected(block: Block): Value
     local last = unitValue()
 
-    for _, expr in exprs do
+    for _, expr in block do
         local result = evaluate(expr)
 
         if expr.Type == "Return" then
@@ -1859,12 +1860,11 @@ function runUnprotected(exprs: { read Expression }): Value
     return last
 end
 
-function caw.run(exprs: { read Expression }): Value
+function caw.run(block: Block): Value
     callFrames = { { VariadicArguments = {} } }
     scopes = { env }
 
-    local success, data = pcall(runUnprotected, exprs)
-
+    local success, data = pcall(runUnprotected, block)
     table.remove(callFrames)
 
     if success then

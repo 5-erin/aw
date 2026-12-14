@@ -203,10 +203,27 @@ let lineColorable: issubtypeof<Line, Uncolorable> = false
 let triangleUncolorableCheck: Uncolorable = triangle
 ]]
 
+local np2Program = [[
+type Red = "red"
+type Blue = "blue"
+type Color = Red | Blue
+type Coloring = Color -> Color -> boolean
+type Uncolorable = Color -> Color -> false
+
+type F = (Red -> Red -> false)
+    & (Red -> Blue -> false)
+    & (Blue -> Red -> false)
+    & (Blue -> Blue -> false)
+
+let f: F = valuenever
+let fUncolorable: Uncolorable = f
+]]
+
 local programs = {
     hm = hmProgram,
     sn = snProgram,
     np = npProgram,
+    np2 = np2Program,
 }
 
 local program = hmProgram
@@ -334,7 +351,7 @@ local result = caw.parse(program)
 
 if printAst then
     print("AST:\n")
-    print(prettyPrint(result.expressions))
+    print(prettyPrint(result.root))
     print("")
 end
 
@@ -346,7 +363,7 @@ if #result.errors > 0 then
     print("")
 else
     print("Output:")
-    local returned = caw.run(result.expressions)
+    local returned = caw.run(result.root)
 
     if returned then
         print(`= { caw.valueToString(returned) }`)
@@ -356,9 +373,9 @@ end
 print("\n--")
 
 if inferer == "hm" then
-    inferers.hm(result.expressions, { LogInference = logInference })
+    inferers.hm(result.root, { LogInference = logInference })
 elseif inferer == "sn" then
-    local solveResult = inferers.sn.run(program, result.expressions, { LogInference = logInference, DumpResults = true })
+    local solveResult = inferers.sn.run(program, result.root, { LogInference = logInference, DumpResults = true })
 
     if #solveResult.typeErrors > 0 then
         caw.logErrors(program, solveResult.typeErrors)

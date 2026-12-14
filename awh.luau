@@ -14,7 +14,7 @@ type TypeVariable = {
 
 type TypeOperator = {
     read Kind: "Operator",
-    read Name: "*error*" | "void" | index<caw.Value, "Type">,
+    read Name: "*error*" | "()" | index<caw.Value, "Type">,
     read Types: { read Type },
 }
 
@@ -34,8 +34,8 @@ local function primitiveType(prim): TypeOperator
     }
 end
 
-local function voidType()
-    return primitiveType("void")
+local function unitType()
+    return primitiveType("()")
 end
 
 local function nilType()
@@ -61,12 +61,12 @@ local function functionType(params: { read Type }, variadic: Type, returns: Type
         types[i] = p
     end
 
-    table.insert(types, variadic or voidType())
+    table.insert(types, variadic or unitType())
 
     if returns then
         table.insert(types, returns)
     else
-        table.insert(types, voidType())
+        table.insert(types, unitType())
     end
 
     return {
@@ -207,7 +207,7 @@ local function typeToString(ty: Type): string
 
                 for i, t in ty.Types do
                     if i == #ty.Types - 1 then
-                        if prune(t).Name ~= "void" then
+                        if prune(t).Name ~= "()" then
                             params[i] = `...{ typeToString(t) }`
                         end
                     elseif i == #ty.Types then
@@ -263,9 +263,9 @@ function occursIn(t: Type, types: { read Type })
     return false
 end
 
-local function isVoid(ty: Type)
+local function isUnit(ty: Type)
     local pr = prune(ty)
-    return pr.Kind == "Operator" and pr.Name == "void"
+    return pr.Kind == "Operator" and pr.Name == "()"
 end
 
 local function isGeneric(v: Type, nonGenerics: { [Type]: true? })
@@ -419,7 +419,7 @@ local function unify(a: Type, b: Type, expr: caw.Expression, depth: number?): bo
             local reportMismatch = true
 
             if a.Name == "function" and b.Name == "function" then
-                if not isVoid(a.Types[#a.Types - 1]) and #b.Types > #a.Types - 1 and b.Types[#b.Types - 1].Kind == "Variable" then
+                if not isUnit(a.Types[#a.Types - 1]) and #b.Types > #a.Types - 1 and b.Types[#b.Types - 1].Kind == "Variable" then
                     success = true
 
                     -- `a` has a variadic, unify against `b` arguments
@@ -442,7 +442,7 @@ local function unify(a: Type, b: Type, expr: caw.Expression, depth: number?): bo
                         end
                     end
 
-                elseif not isVoid(b.Types[#b.Types - 1]) then
+                elseif not isUnit(b.Types[#b.Types - 1]) then
                     -- try swapping them
                     success = unify(b, a, expr, depth + 1)
                     reportMismatch = false -- inner expr already reported mismatch
@@ -492,12 +492,12 @@ local genericT = typeVariable()
 local typeAssociations: { [string]: Type? } = {
     -- HMLIMIT: The type of `print`, `(...unknown) -> void`, is inexpressible, because `unknown` would have to be a "top type" that
     -- "unifies" "successfully" against everything, and does not instantiate.
-    print = functionType({}, genericT, voidType()),
-    typeof = functionType({ genericT }, voidType(), stringType()),
-    tostring = functionType({ genericT }, voidType(), stringType()),
-    tonumber = functionType({ numberType() }, voidType(), numberType()), -- HMLIMIT: We cannot express that this returns `number | nil`.
+    print = functionType({}, genericT, unitType()),
+    typeof = functionType({ genericT }, unitType(), stringType()),
+    tostring = functionType({ genericT }, unitType(), stringType()),
+    tonumber = functionType({ numberType() }, unitType(), numberType()), -- HMLIMIT: We cannot express that this returns `number | nil`.
 
-    list_clear = functionType({ listType(genericT), numberType(), genericT }, voidType(), voidType()),
+    list_clear = functionType({ listType(genericT), numberType(), genericT }, unitType(), unitType()),
 }
 
 local builtin = {}
@@ -536,16 +536,14 @@ local function infer_(expr: caw.Expression, state: InferenceState): Type
 
     if expr.Type == "Declaration" then
         local ty = if expr.Declaration.Value then infer(expr.Declaration.Value, state) else nilType()
-
-        if isVoid(ty) then
-            ty = errorReport(`Tried to assign '{ expr.Declaration.Name }' to an expression that returns 'void'.`, expr)
-        end
-
         typeAssociations[expr.Declaration.Name] = ty
+
         return ty
 
     elseif expr.Type == "Constant" then
-        if expr.Constant.Type == "nil" then
+        if expr.Constant.Type == "Unit" then
+            return unitType()
+        elseif expr.Constant.Type == "nil" then
             return nilType()
         elseif expr.Constant.Type == "boolean" then
             return booleanType()
@@ -600,10 +598,6 @@ local function infer_(expr: caw.Expression, state: InferenceState): Type
 
                 local now = infer(expr.Right, state)
 
-                if now.Kind == "Operator" and now.Name == "void" then
-                    return errorReport(`Tried to mutate '{ expr.Left.Reference }' to void.`, expr)
-                end
-
                 -- TODO luau, soundness bug?
                 unify(now, prev, expr.Right)
                 return prev
@@ -639,14 +633,14 @@ local function infer_(expr: caw.Expression, state: InferenceState): Type
 
         assert(state.CurrentReturnType)
 
-        local here = voidType()
+        local here = unitType()
 
         if expr.Return then
             here = infer(expr.Return, state)
         end
 
         unify(here, state.CurrentReturnType, expr)
-        return voidType()
+        return unitType()
 
     elseif expr.Type == "IfCondition" then
         local condition = infer(expr.Condition, state)
@@ -692,7 +686,7 @@ local function infer_(expr: caw.Expression, state: InferenceState): Type
 
     elseif expr.Type == "Function" then
         local paramTys = table.create<<Type>>(#expr.Function.Parameters + 1)
-        local variadic = voidType()
+        local variadic = unitType()
 
         local shadowed = {}
 
@@ -726,7 +720,7 @@ local function infer_(expr: caw.Expression, state: InferenceState): Type
             infer(b, state)
         end
 
-        local retTy = voidType()
+        local retTy = unitType()
 
         if state.CurrentReturnType then
             retTy = state.CurrentReturnType
@@ -875,7 +869,7 @@ local function writeInferenceLogs()
     end
 end
 
-local function hm(expressions: { read caw.Expression }, options: { read LogInference: boolean })
+local function hm(root: caw.Block, options: { read LogInference: boolean })
     logInference = options.LogInference
 
     if logInference then
@@ -886,7 +880,7 @@ local function hm(expressions: { read caw.Expression }, options: { read LogInfer
         unificationStep = nil
     end
 
-    for _, v in expressions do
+    for _, v in root do
         inferenceStep = nil
         infer(v, { NonGeneric = {} })
 

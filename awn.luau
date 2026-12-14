@@ -10,6 +10,7 @@
 local awn = {}
 
 local caw = require("./caw")
+
 local logInference = false
 local typeErrors: { caw.Diagnostic } = {}
 
@@ -29,9 +30,9 @@ type NeverType = {
 }
 
 -- "Unknown"  = Not yet determined.
--- "Negative" = Appears in contravariant positions only, take upper bound when eliminating.
--- "Positive" = Appears in covariant positions only, take lower bound when eliminating.
--- "Mixed"    = Appears in both kinds of positions, generalize.
+-- "Negative" = Appears in covariant positions (`'a <: T`) only, take upper bound (`T`) when eliminating.
+-- "Positive" = Appears in contravariant positions (`U <: 'a`) only, take lower bound (`U`) when eliminating.
+-- "Mixed"    = Appears in both kinds of positions, generalize and union with lower bound.
 type Polarity = "Unknown" | "Negative" | "Positive" | "Mixed"
 
 -- `T <: 'a <: U`.
@@ -591,7 +592,6 @@ local function union(a: NormalizedType, b: NormalizedType): NormalizedType
     local lists = nil
 
     if a.lists.cofinite or b.lists.cofinite then
-        assert(#a.lists.items == 0 and #b.lists.items == 0)
         lists = { cofinite = true, items = {} }
     else
         local items = table.clone(a.lists.items) :: { NormalizedListItemType? }
@@ -626,7 +626,6 @@ local function union(a: NormalizedType, b: NormalizedType): NormalizedType
     local functions = nil
 
     if a.functions.cofinite or b.functions.cofinite then
-        assert(#a.functions.items == 0 and #b.functions.items == 0)
         functions = { cofinite = true, items = {} }
     else
         local aItems = a.functions.items
@@ -1334,12 +1333,12 @@ function awn.isFunctionItemSubtypeOf(a: NormalizedFunctionItemType, b: Normalize
                             By function call, we have the subtype constraint `(true -> number) & (false -> string) <: (boolean | nil) -> 'a`.
                             `receiving` is `boolean | nil`, `allowing` is `true` for overload #1 and `false` for overload #2.
 
-                            * The first overload consumes/"absorbs" `true` from `boolean | nil`, `false | nil` remains
+                            * The first overload consumes/"absorbs" `true` from `boolean | nil`, `false | nil` remain
                                 (`(boolean | nil) & ~true` = `false | nil`).
                             * The second overload absorbs `false`, so `(false | nil) & ~false` = `nil`, `nil` remains.
                             * There are no remaining overloads to consume the argument down to `never`, so we report an error when this loop exits.
                             * If the `| nil` was omitted, then we would've consumed the entirety of the argument.
-                            * The inferred return type is `number | string` by `receiving & allowing` being inhabited for both overloads.
+                                The inferred return type would then be `number | string` as `receiving & allowing` is inhabited for both overloads.
                         ]]--
                         local missing = intersect(paramAbsorption[i] or receiving, negate(allowing))
                         paramAbsorption[i] = missing
@@ -1380,7 +1379,7 @@ function awn.isFunctionItemSubtypeOf(a: NormalizedFunctionItemType, b: Normalize
                 else
                     table.insert(
                         failed,
-                        `{ signature } does not return '{ normalizationToString(cb.returns) }'.`
+                        `{ signature } does not return '{ normalizationToString(cb.returns) }': { returnResult.failedPath }`
                     )
                     continue
                 end
@@ -1391,7 +1390,7 @@ function awn.isFunctionItemSubtypeOf(a: NormalizedFunctionItemType, b: Normalize
 
         for i, p in paramAbsorption do
             if not isNever(p) then
-                table.insert(failed, `Function does not accept '{ normalizationToString(p) }'`)
+                table.insert(failed, `Function does not accept '{ normalizationToString(p) }' for argument #{ i }.`)
                 found = false
             end
         end
@@ -1497,18 +1496,20 @@ end
 local function concretePortionOf(n: NormalizedType): NormalizedType
     return {
         errors = n.errors,
+        units = n.units,
         nils = n.nils,
         booleans = n.booleans,
         numbers = n.numbers,
         strings = n.strings,
         lists = n.lists,
         functions = n.functions,
+        pending = {},
     }
 end
 ]]--
 
 local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResult
-    local freeChanges: { RequiredBoundsChange } = {}
+    local requiredChanges: { RequiredBoundsChange } = {}
 
     local aFrees = freeTypesOf(a)
     if aFrees then
@@ -1523,7 +1524,7 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
                 Upper = awn.normalizationToType(b),
                 -- IntersectUpperWith = awn.normalizationToType(intersect(b, rem)),
             }
-            table.insert(freeChanges, rbc)
+            table.insert(requiredChanges, rbc)
         end
     end
 
@@ -1536,12 +1537,12 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
                 Kind = "Lower",
                 Lower = awn.normalizationToType(a),
             }
-            table.insert(freeChanges, rbc)
+            table.insert(requiredChanges, rbc)
         end
     end
 
-    if next(freeChanges) ~= nil then
-        return subtypeSuccess(freeChanges)
+    if #requiredChanges > 0 then
+        return subtypeSuccess(requiredChanges)
     end
 
     local surpressed = a.errors or b.errors
@@ -1592,8 +1593,6 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
             end
         end
     end
-
-    local requiredChanges: { RequiredBoundsChange } = {}
 
     -- `list </: { T }`
     if a.lists.cofinite and not b.lists.cofinite then
@@ -2295,7 +2294,18 @@ local function constrainSubtype(state: InferenceState, span: caw.Span, sub: Type
 
         -- TODO
         -- `check` does not catch incompatible bounds errors. See the "error infer() ReadIndex bounds" test.
-        errorReport(`Type error: Expected this to be '{ typeToString(awn.simplify(free.UpperBound)) }', but got '{ typeToString(awn.simplify(free.LowerBound)) }'.`, span)
+        local normUpper = normalize(free.UpperBound)
+        local normLower = normalize(free.LowerBound)
+        local r = isSubtypeOf(normLower, normUpper)
+
+        local message = `Type error: Expected this to be '{ typeToString(free.UpperBound) }', but got '{ typeToString(free.LowerBound) }'`
+        if not r.holds then
+            message ..= `: { r.failedPath }.`
+        else
+            message ..= "."
+        end
+
+        errorReport(message, span)
     end
 
     awn.check(sub, assert(super), span) -- TODO luau assert.
@@ -2548,7 +2558,9 @@ local function gatherFreeTypeSubstitutions_(state: GatherFreeTypeSubstitutionsSt
 
     elseif ty.Kind == "List" then
         gatherFreeTypeSubstitutions_(state, ty.Read, "readable list items of " .. name)
+        state.polarity = invert(state.polarity)
         gatherFreeTypeSubstitutions_(state, ty.Write, "writable list items of " .. name)
+        state.polarity = invert(state.polarity)
 
     elseif ty.Kind == "Function" then
         state.polarity = invert(state.polarity)
@@ -2918,7 +2930,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         return errorReport(`Invalid reference '{ name }'.`, expr.span)
 
     elseif expr.Type == "List" then
-        local itemsTy = if expected and expected.Kind == "List" and expected.Read.Kind ~= "Generic" then expected.Read else interiorFreeType(state)
+        local itemsTy = if expected and expected.Kind == "List" then expected.Read else interiorFreeType(state)
 
         for _, item in expr.List do
             local currentItemTy = infer(state, item, itemsTy)
@@ -3199,12 +3211,23 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         local fnTy = infer(state, expr.Call.Subject)
         local arguments = table.create<<Type>>(#expr.Call.Arguments)
         local variadic = neverType
+        local expectFn = nil
+
+        if fnTy.Kind == "Function" then
+            local subs = {}
+
+            for _, gen in fnTy.Generics do
+                subs[gen] = freeType()
+            end
+
+            expectFn = substituteAllIn(fnTy, subs)
+        end
 
         for i, a in expr.Call.Arguments do
             if a.Type == "VariadicArguments" then
                 variadic = currentFunction.variadic
             else
-                local expect = (fnTy.Kind == "Function" and fnTy.Parameters[i]) or nil
+                local expect = (expectFn and expectFn.Kind == "Function" and expectFn.Parameters[i]) or nil
                 arguments[i] = infer(state, a, expect)
             end
         end
@@ -3228,15 +3251,13 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
         end
 
         if expr.ElseBody then
-            local last
+            local last = unitType
 
             for _, v in expr.ElseBody do
                 last = infer(state, v)
             end
 
-            if last then
-                result = makeUnion(result, last)
-            end
+            result = makeUnion(result, last)
         end
 
         if expected then
@@ -3597,7 +3618,7 @@ export type SolverResult = {
     read localTypeAssociations: { read [string]: Type? },
 }
 
-function awn.run(source: string, expressions: { read caw.Expression }, options: { read LogInference: boolean, read DumpResults: boolean? }): SolverResult
+function awn.run(source: string, block: caw.Block, options: { read LogInference: boolean, read DumpResults: boolean? }): SolverResult
     localTypeEnv = {}
     table.clear(typeEnvOrdered)
     typeErrors = {}
@@ -3621,7 +3642,7 @@ function awn.run(source: string, expressions: { read caw.Expression }, options: 
         },
     }
 
-    for _, expr in expressions do
+    for _, expr in block do
         infer(state, expr)
     end
 

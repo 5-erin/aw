@@ -1242,16 +1242,21 @@ local function isListSubtypeOf(a: NormalizedListItemType, b: NormalizedListItemT
 
     return {
         holds = true,
-        errorSurpressed = r1.surpressed or r2.surpressed,
         requiredBoundsChanges = changes,
     }
 end
 
 function awn.isFunctionItemSubtypeOf(a: NormalizedFunctionItemType, b: NormalizedFunctionItemType, nA: NormalizedType, nB: NormalizedType): SubtypingResult
     local requiredChanges = {}
+    -- print("\n-----\n")
 
     for i, cb in b do
-        local paramAbsorption: { NormalizedType? } = {}
+        type AbsorptionRecord = {
+            read overload: NormalizedFunctionComponentType,
+            read remaining: { NormalizedType? },
+        }
+
+        local paramAbsorption: { AbsorptionRecord? } = {}
         local found = false
         local failed = {}
 
@@ -1311,6 +1316,63 @@ function awn.isFunctionItemSubtypeOf(a: NormalizedFunctionItemType, b: Normalize
                 continue
             end
 
+            local thisAbsorption = nil
+
+            -- TODO.
+            for _, absorbs in paramAbsorption do
+                local ok = true
+
+                for i, receiving in cb.parameters do
+                    if i == #cb.parameters then
+                        continue
+                    end
+
+                    local allowing = ca.parameters[i] or ca.variadic
+
+                    if hasNonNegatables(allowing) then
+                        ok = false
+                        break
+                    end
+
+                    local abs = assert(absorbs.overload.parameters[i])
+                    assert(abs)
+
+                    --[[
+                        f: ((true, true) -> number) & ((false, false) -> number)
+                        <: (boolean, boolean) -> number
+
+                        In the first overload, we visit `(true, true) -> number` with `(boolean, boolean) -> number`,
+                        `(true, false)`, `(false, true)`, and `(false, false)` should remain.
+                        The second overload absorbs `(false, false)`, leaving `(true, false)` and `(false, true)`.
+
+                        Set 1: `(true, boolean & ~true)`, `(boolean & ~true, true)`, `(boolean & ~true, boolean & ~true)`.
+                        Set 2: `(true, boolean & ~true)`, `(boolean & ~true, true)`, `(boolean & ~true & ~false, boolean & ~true & ~false)` (aka `never` aka fully absorbed)
+                    ]]--
+
+                    -- print(`ABS: { normalizationToString(abs) } & ~{ normalizationToString(allowing) } = { normalizationToString(intersect(abs, negate(allowing))) }`)
+
+                    -- print(`AAA { normalizationToString(allowing) } and { normalizationToString(abs) }`)
+                    if not awn.isSubtypeOf(allowing, abs).holds then
+                        ok = false
+                        break
+                    end
+                end
+
+                if ok then
+                    thisAbsorption = absorbs
+                    break
+                end
+            end
+
+            -- print(signature)
+            if not thisAbsorption then
+                thisAbsorption = { overload = ca, remaining = {} :: { NormalizedType? } }
+                -- print("Here")
+                table.insert(paramAbsorption, thisAbsorption)
+            end
+
+            assert(thisAbsorption)
+
             for i, receiving in cb.parameters do
                 local allowing = ca.parameters[i] or ca.variadic
                 local paramResult = awn.isSupertypeOf(allowing, receiving)
@@ -1318,7 +1380,7 @@ function awn.isFunctionItemSubtypeOf(a: NormalizedFunctionItemType, b: Normalize
                 if paramResult.holds then
                     -- TODO luau cast.
                     table.move(paramResult.requiredBoundsChanges, 1, #paramResult.requiredBoundsChanges, #requiredChanges + 1, requiredChanges :: any)
-                    paramAbsorption[i] = normalizedNever()
+                    thisAbsorption.remaining[i] = normalizedNever()
                 else
                     if hasNonNegatables(allowing) or isNever(intersect(receiving, allowing)) then
                         local paramStr = normalizationToString(assert(cb.parameters[i]))
@@ -1348,8 +1410,9 @@ function awn.isFunctionItemSubtypeOf(a: NormalizedFunctionItemType, b: Normalize
                             * If the `| nil` was omitted, then we would've consumed the entirety of the argument.
                                 The inferred return type would then be `number | string` as `receiving & allowing` is inhabited for both overloads.
                         ]]--
-                        local missing = intersect(paramAbsorption[i] or receiving, negate(allowing))
-                        paramAbsorption[i] = missing
+                        local missing = intersect(thisAbsorption.remaining[i] or receiving, negate(allowing))
+                        -- print(`{ i }: { normalizationToString(thisAbsorption.remaining[i] or receiving) } & ~{ normalizationToString(allowing) } = { normalizationToString(missing) }`)
+                        thisAbsorption.remaining[i] = missing
                     end
                 end
             end
@@ -1396,10 +1459,12 @@ function awn.isFunctionItemSubtypeOf(a: NormalizedFunctionItemType, b: Normalize
             found = true
         end
 
-        for i, p in paramAbsorption do
-            if not isNever(p) then
-                table.insert(failed, `Function does not accept '{ normalizationToString(p) }' for argument #{ i }.`)
-                found = false
+        for _, a in paramAbsorption do
+            for i, p in a.remaining do
+                if not isNever(p) then
+                    table.insert(failed, `Function does not accept '{ normalizationToString(p) }' for argument #{ i }.`)
+                    found = false
+                end
             end
         end
 

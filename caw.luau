@@ -6,25 +6,25 @@ export type Value =
     | LiteralValue
     | {
         read Type: "list",
-        read Value: { Value },
+        read Value: { Value? },
       }
     | {
         read Type: "function",
         read Value:
             | {
                 read IsLuau: true,
-                read Function: ({ Value }) -> Value,
+                read Function: ({ Value? }) -> Value,
               }
             | {
                 read IsLuau: false,
-                read Parameters: { string },
+                read Parameters: { string? },
                 read Variadic: boolean,
-                read Body: { Expression },
+                read Body: Block,
               },
       }
     | {
         read Type: "tuple",
-        read Value: { read Value },
+        read Value: { read Value? },
       }
 
 export type LiteralValue =
@@ -1563,84 +1563,78 @@ local function evaluate(expr: Expression): Value
         return v
 
     elseif expr.Type == "Call" then
-        local subj = expr.Call.Subject
-        local fn = evaluate(subj)
+        local fn = evaluate(expr.Call.Subject)
 
-        if fn then
-            if fn.Type ~= "function" then
-                fail(`Cannot call a { fn.Type }.`)
-                error(`Unreachable.`)
-            end
-
-            if not fn.Value.IsLuau and #expr.Call.Arguments < #fn.Value.Parameters then
-                fail(`Function expects at least { #fn.Value.Parameters } argument(s) but only got { #expr.Call.Arguments }.`)
-                error(`Unreachable.`)
-            end
-
-            local arguments = table.create<<Value>>(#expr.Call.Arguments)
-
-            for i, a in expr.Call.Arguments do
-                if a.Type == "Tuple" then
-                    local varargs = callFrames[#callFrames].VariadicArguments
-
-                    for vi, va in varargs do
-                        arguments[i + vi - 1] = va
-                    end
-                else
-                    arguments[i] = evaluate(a)
-                end
-            end
-
-            if fn.Value.IsLuau then
-                table.insert(callFrames, { VariadicArguments = {} })
-
-                local returned = fn.Value.Function(arguments)
-
-                table.remove(callFrames)
-                return returned
-            else
-                local scope: Scope = {}
-
-                for i, p in fn.Value.Parameters do
-                    scope[p] = arguments[i]
-                end
-
-                local variadicArgs = {}
-
-                if #fn.Value.Parameters < #expr.Call.Arguments and fn.Value.Variadic then
-                    for i = #fn.Value.Parameters + 1, #expr.Call.Arguments do
-                        table.insert(variadicArgs, evaluate(expr.Call.Arguments[i]))
-                    end
-                end
-
-                table.insert(scopes, scope)
-                table.insert(callFrames, { VariadicArguments = variadicArgs })
-
-                local success, data = pcall(runUnprotected, fn.Value.Body)
-
-                table.remove(callFrames)
-                table.remove(scopes)
-
-                local returned: Value?
-
-                if success then
-                    returned = data
-                elseif typeof(data) == "table" and (data :: any).NormalReturn == true then
-                    returned = (data :: any).NormalReturnValue
-                else
-                    error(data)
-                end
-
-                return returned
-            end
-        else
-            fail(`Cannot call void.`)
+        if fn.Type ~= "function" then
+            fail(`Cannot call a value of type '{ fn.Type }'.`)
             error(`Unreachable.`)
+        end
+
+        if not fn.Value.IsLuau and #expr.Call.Arguments < #fn.Value.Parameters then
+            fail(`Function expects at least { #fn.Value.Parameters } argument(s) but only got { #expr.Call.Arguments }.`)
+            error(`Unreachable.`)
+        end
+
+        local arguments = table.create<<Value>>(#expr.Call.Arguments)
+
+        for i, a in expr.Call.Arguments do
+            if a.Type == "Tuple" then
+                local varargs = callFrames[#callFrames].VariadicArguments
+
+                for vi, va in varargs do
+                    arguments[i + vi - 1] = va
+                end
+            else
+                arguments[i] = evaluate(a)
+            end
+        end
+
+        if fn.Value.IsLuau then
+            table.insert(callFrames, { VariadicArguments = {} })
+
+            local returned = fn.Value.Function(arguments)
+
+            table.remove(callFrames)
+            return returned
+        else
+            local scope: Scope = {}
+
+            for i, p in fn.Value.Parameters do
+                scope[p] = arguments[i]
+            end
+
+            local variadicArgs = {}
+
+            if #fn.Value.Parameters < #expr.Call.Arguments and fn.Value.Variadic then
+                for i = #fn.Value.Parameters + 1, #expr.Call.Arguments do
+                    table.insert(variadicArgs, evaluate(expr.Call.Arguments[i]))
+                end
+            end
+
+            table.insert(scopes, scope)
+            table.insert(callFrames, { VariadicArguments = variadicArgs })
+
+            local success, data = pcall(runUnprotected, fn.Value.Body)
+
+            table.remove(callFrames)
+            table.remove(scopes)
+
+            local returned: Value?
+
+            if success then
+                returned = data
+            elseif typeof(data) == "table" and (data :: any).NormalReturn == true then
+                returned = (data :: any).NormalReturnValue
+            else
+                error(data)
+            end
+
+            return returned
         end
     elseif expr.Type == "Constant" then
         return expr.Constant
-    elseif expr.Type == "Reference" then
 
+    elseif expr.Type == "Reference" then
         for i = #scopes, 1, -1 do
             local v = scopes[i][expr.Reference]
             if v then
@@ -1705,6 +1699,7 @@ local function evaluate(expr: Expression): Value
             end
 
             return stringValue(leftEval.Value .. rightEval.Value)
+
         elseif expr.Operator == "=" then
             assert(expr.Left.Type == "Reference", "This should've been caught by the parser.")
 
@@ -1745,6 +1740,9 @@ local function evaluate(expr: Expression): Value
                 return numberValue(left / right)
             elseif expr.Operator == "//" then
                 return numberValue(left // right)
+            elseif expr.Operator == "#" then
+                fail(`'#' is not a valid binary operator.`)
+                error(`Unreachable.`)
             else
                 unreachable(expr.Operator)
                 error(`Unreachable.`)
@@ -1760,6 +1758,7 @@ local function evaluate(expr: Expression): Value
             end
 
             return numberValue(-operandEval.Value)
+
         elseif expr.Operator == "#" then
             if operandEval.Type == "string" or operandEval.Type == "list" then
                 return numberValue(#operandEval.Value)
@@ -1772,7 +1771,7 @@ local function evaluate(expr: Expression): Value
             error(`Unreachable.`)
         end
     elseif expr.Type == "Function" then
-        local params = table.create<<string>>(#expr.Function.Parameters)
+        local params = table.create<<string?>>(#expr.Function.Parameters)
 
         for i, p in expr.Function.Parameters do
             params[i] = p.Name
@@ -1802,7 +1801,7 @@ local function evaluate(expr: Expression): Value
             NormalReturnValue = if expr.Return then evaluate(expr.Return) else unitValue(),
         })
     elseif expr.Type == "List" then
-        local values = table.create<<Value>>(#expr.List)
+        local values = table.create<<Value?>>(#expr.List)
 
         for i, v in expr.List do
             values[i] = evaluate(v)
@@ -1848,7 +1847,7 @@ local function evaluate(expr: Expression): Value
         local index = evaluate(expr.Index)
         assert(index.Type == "number", `Expected a number as the index value, got { index.Type }.`)
 
-        return list.Value[index.Value]
+        return list.Value[index.Value] or nilValue()
 
     elseif expr.Type == "WriteIndex" then
         local list = evaluate(expr.List)
@@ -1858,7 +1857,12 @@ local function evaluate(expr: Expression): Value
         assert(index.Type == "number", `Expected a number as the index value, got { index.Type }.`)
 
         local value = evaluate(expr.Value)
-        list.Value[index.Value] = value
+
+        if value.Type == "nil" then
+            list.Value[index.Value] = nil
+        else
+            list.Value[index.Value] = value
+        end
 
         return value
 

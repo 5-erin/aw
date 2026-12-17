@@ -1656,7 +1656,7 @@ local function isSubtypeOf(a: NormalizedType, b: NormalizedType): SubtypingResul
     elseif a.strings.cofinite and b.strings.cofinite then
         for s, _ in b.strings.items do
             if not a.strings.items[s] then
-                return fail(`Missing negation \`"{ s }"\``)
+                return fail(`Missing negation of \`"{ s }"\``)
             end
         end
     elseif not a.strings.cofinite and not b.strings.cofinite then

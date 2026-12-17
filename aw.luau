@@ -258,6 +258,7 @@ local inferers = {
 local logInference = false
 local inferer: keyof<typeof(inferers)> = "hm"
 local printAst = false
+local eval = false
 
 local helpText = [[
 
@@ -268,6 +269,7 @@ Arguments:
     --log-inference  - Enable logging for the inference algorithm.
     --inference <A>  - Select the inference algorithm: "hm", "sn".
     --ast            - Dump the generated AST of the program.
+    --eval           - Run the interpreter.
     --test           - Run tests.
     --help           - Show this help message and exit.
 ]]
@@ -315,12 +317,14 @@ if select("#", ...) > 0 then
                     --inferer = "hm" -- TODO luau cast
                     inferer = algo
 
-                    if algo == "hm" then
-                        program = hmProgram
-                        print(`The default program will be 'hm'.\n`)
-                    elseif algo == "sn" then
-                        program = snProgram
-                        print(`The default program will be 'sn'.\n`)
+                    if not table.find({ ... }, "--program") and not table.find({ ... }, "--program-name") then
+                        if algo == "hm" then
+                            program = hmProgram
+                            print(`The default program will be 'hm'.\n`)
+                        elseif algo == "sn" then
+                            program = snProgram
+                            print(`The default program will be 'sn'.\n`)
+                        end
                     end
                 else
                     print(`Invalid '--inferer' algorithm '{ algo }', please check '--help' for the supported algorithms.`)
@@ -334,6 +338,8 @@ if select("#", ...) > 0 then
             end
         elseif arg == "--ast" then
             printAst = true
+        elseif arg == "--eval" then
+            eval = true
         elseif arg == "--test" then
             local prefix = select(i + 1, ...)
             runTests(prefix)
@@ -361,7 +367,7 @@ if #result.errors > 0 then
     caw.logErrors(program, result.errors)
 
     print("")
-else
+elseif eval then
     print("Output:")
     local returned = caw.run(result.root)
 

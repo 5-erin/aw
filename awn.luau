@@ -1892,7 +1892,7 @@ local function typeToString_(ty: Type, state: ToStringState): string
         if ty.Read == ty.Write or (r.holds and #r.requiredBoundsChanges == 0) then
             str = `\{ { typeToString_(ty.Read, state) } }`
         else
-            if isNever(readNorm) then
+            if isUnknown(readNorm) then
                 str = `\{ write { typeToString_(ty.Write, state) } }`
             elseif isNever(writeNorm) then
                 str = `\{ read { typeToString_(ty.Read, state) } }`
@@ -3068,7 +3068,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
 
     elseif expr.Type == "WriteIndex" then
         local itemsTy = expected or interiorFreeType(state)
-        local neededListType = listType(neverType, itemsTy)
+        local neededListType = listType(unknownType, itemsTy)
 
         local listTy = infer(state, expr.List, neededListType)
         local indexTy = infer(state, expr.Index, numberType)
@@ -3499,14 +3499,18 @@ local function fail(error: string): Fail
 end
 
 type TypeFunction = {
-    read canReduceGenerics: boolean,
+    read canReducePendings: boolean,
     read tryReduce: ({ read Type? }) -> ReductionResult,
 }
 
 -- local typeFunctionsStuckOnTypeFunctions: { [Type]: { Type } } = {}
 
+local function isSticky(ty: Type)
+    return ty.Kind == "Generic" or ty.Kind == "Free" or ty.Kind == "TypeInstantiation"
+end
+
 local function stick(typeFunction: TypeFunction, me: Type, ty: Type): Stuck | false
-    if (ty.Kind == "Generic" and not typeFunction.canReduceGenerics) or ty.Kind == "Free" or ty.Kind == "TypeInstantiation" then
+    if isSticky(ty) and not typeFunction.canReducePendings then
         return stuck()
     --[[
     elseif ty.Kind == "TypeInstantiation" then
@@ -3583,18 +3587,53 @@ local function simplify_TypeFunction(arguments: { read Type? }): ReductionResult
     return ok(awn.simplify(assert(arguments[1])))
 end
 
-local typeFunctions: { [string]: TypeFunction? } = {
+local function apply_TypeFunction(arguments: { read Type? }): ReductionResult
+    if #arguments ~= 2 then
+        return fail(`Expected exactly 2 type arguments, got { #arguments } instead.`)
+    end
+
+    local functionTy = assert(arguments[1])
+    local argumentTy = assert(arguments[2])
+
+    if isSticky(functionTy) then
+        return stuck()
+    end
+
+    local resultTy = freeType()
+    local expectTy = functionType({}, { argumentTy }, neverType, resultTy)
+    subtypingRelation(functionTy, expectTy)
+
+    local result = gatherFreeTypeSubstitutions(
+        {
+            freeTypes = { resultTy },
+            polarity = "Positive",
+            alwaysConcretize = false,
+        },
+        expectTy,
+        "apply<>"
+    )
+
+    resultTy = substituteAllIn(resultTy, result.substitutions)
+    return ok(resultTy)
+end
+
+local typeFunctions: { read [string]: TypeFunction? } = {
     issubtypeof = {
-        canReduceGenerics = false,
+        canReducePendings = false,
         tryReduce = issubtypeof_TypeFunction,
     },
     items = {
-        canReduceGenerics = false,
+        canReducePendings = false,
         tryReduce = items_TypeFunction,
     },
     simplify = {
-        canReduceGenerics = false,
+        canReducePendings = false,
         tryReduce = simplify_TypeFunction,
+    },
+    apply = {
+        -- Only the first argument is required to be non-pending.
+        canReducePendings = true,
+        tryReduce = apply_TypeFunction,
     },
 }
 

@@ -848,6 +848,57 @@ test("do not absorb arguments across incompatible non-curried overloads", functi
     ]]))
 end)
 
+--[=[
+test("omega combinator is not infinitely reduced", function()
+    check([[
+        type omega = apply<<T>(T) -> apply<T, T>, <U>(U) -> apply<U, U>>
+    ]])
+end)
+
+test("Y combinator is not infinitely reduced", function()
+    check([[
+        type Y = <T>(T) -> apply<<U>(U) -> apply<T, apply<U, U>>, <V>(V) -> apply<T, apply<V, V>>>
+        type f = apply<Y, number -> number>
+    ]])
+end)
+]=]--
+
+test("list insert rw", function()
+    expectType(requireNoErrors(check([[
+        function insert<T>(into: { T }, value: T)
+            into[#into] = value
+        end
+
+        let l = {}
+        insert(l, "hello")
+        insert(l, "world")
+    ]])), "l").toBe("{ \"hello\" | \"world\" }")
+end)
+
+test("list insert r", function()
+    expectType(requireError(check([[
+        function insert<T>(into: { read T }, value: T)
+            into[#into] = value
+        end
+
+        let l = {}
+        insert(l, "hello")
+        insert(l, "world")
+    ]])), "l").toBe("{ unknown }")
+end)
+
+test("list insert w", function()
+    expectType(requireNoErrors(check([[
+        function insert<T>(into: { write T }, value: T)
+            into[#into] = value
+        end
+
+        let l = {}
+        insert(l, "hello")
+        insert(l, "world")
+    ]])), "l").toBe("{ \"hello\" | \"world\" }")
+end)
+
 local function runTests(prefix: string?)
     if prefix then
         print(`Running all tests with prefix "{ prefix }".\n`)

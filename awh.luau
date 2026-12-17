@@ -150,7 +150,7 @@ local function exprToStringShallow(expr: caw.Expression)
 end
 
 local function errorReport(msg, expr: caw.Expression)
-    print(`{ expr.span.start.line }:{ expr.span.start.column } - { exprToStringShallow(expr) }: { msg }`)
+    print(`{ caw.positionToString(expr.span.start) } - { exprToStringShallow(expr) }: { msg }`)
     return errorType()
 end
 
@@ -477,9 +477,9 @@ local function unify(a: Type, b: Type, expr: caw.Expression, depth: number?): bo
     if not success then
         -- Leaving the unification trail as diagnostics is bad.
         if depth > 1 then
-            print(`{ expr.span.start.line }:{ expr.span.start.column }: { typeToString(a) } is not { typeToString(b) }, so`)
+            print(`{ caw.positionToString(expr.span.start) }: { typeToString(a) } is not { typeToString(b) }, so`)
         else
-            print(`{ expr.span.start.line }:{ expr.span.start.column }: { typeToString(a) } is not { typeToString(b) }.`)
+            print(`{ caw.positionToString(expr.span.start) }: { typeToString(a) } is not { typeToString(b) }.`)
         end
     end
 
@@ -853,7 +853,7 @@ local function writeInferenceLogs()
 
     local function logInferenceStep(step: InferenceStep, indent: string?)
         indent = indent or ""
-        print(`{ indent }Infer { step.Source.span.start.line }:{ step.Source.span.start.column }:{ exprToStringShallow(step.Source) }.`)
+        print(`{ indent }Infer { caw.positionToString(step.Source.span.start) }:{ exprToStringShallow(step.Source) }.`)
 
         for _, unification in step.Unifications do
             logUnificationStep(unification, indent .. "  ")

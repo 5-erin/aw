@@ -299,9 +299,9 @@ local function errorReport(message: string, span: caw.Span): Type
     return errorType
 end
 
-local missingSpan = {
-    start = { line = 1, column = 1, offset = 1 },
-    stop = { line = 1, column = 1, offset = 1 }
+local missingSpan: caw.Span = {
+    start = { offset = 1, line = 1, lineBeginning = 1 },
+    stop = { offset = 1, line = 1, lineBeginning = 1 }
 }
 
 local function makeUnion(a: Type, b: Type): Type
@@ -2372,7 +2372,7 @@ end
 
 -- `subtypingRelation`, but report error if relation does not hold.
 local function constrainSubtype(state: InferenceState, span: caw.Span, sub: Type, super: Type)
-    log(`{ span.start.line }:{ span.start.column }: Constraining:`)
+    log(`{ caw.positionToString(span.start) }: Constraining:`)
     sub, super = awn.reduceTypeFunctions(sub), awn.reduceTypeFunctions(super)
 
     local erroneous = subtypingRelation(sub, assert(super)) -- TODO luau assert.
@@ -3274,7 +3274,7 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
             freeTypes = functionScope.freeTypes,
         }
 
-        log(`{ expr.span.start.line }:{ expr.span.start.column }: Eliminating free types: { typeToString(fnTy) }`)
+        log(`{ caw.positionToString(expr.span.start) }: Eliminating free types: { typeToString(fnTy) }`)
         local generalization = gatherFreeTypeSubstitutions(generalizerOptions, fnTy, "function")
 
         if logInference then
@@ -3329,10 +3329,11 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
 
     elseif expr.Type == "Call" then
         local currentFunction = currentFunctionScope(state)
-        local fnTy = infer(state, expr.Call.Subject)
         local arguments = table.create<<Type>>(#expr.Call.Arguments)
         local variadic = neverType
         local expectFn = nil
+
+        local fnTy = infer(state, expr.Call.Subject)
 
         if fnTy.Kind == "Function" then
             local subs = {}
@@ -3355,8 +3356,19 @@ local function infer(state: InferenceState, expr: caw.Expression, expected: Type
 
         local retTy = expected or interiorFreeType(state)
         local callsiteTy = functionType({}, arguments, variadic, retTy)
-        constrainSubtype(state, expr.span, fnTy, callsiteTy)
 
+        --[[
+            We flow the types down for IIFEs:
+
+            let x: boolean = (function()
+                return 1 --> Report error at `1`.
+            end)()
+        ]]--
+        if fnTy.Kind ~= "error" then
+            fnTy = infer(state, expr.Call.Subject, callsiteTy)
+        end
+
+        constrainSubtype(state, expr.span, fnTy, callsiteTy)
         return retTy
 
     elseif expr.Type == "IfCondition" then -- TODO luau cast?

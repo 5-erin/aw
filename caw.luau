@@ -13,7 +13,7 @@ export type Value =
         read Value:
             | {
                 read IsLuau: true,
-                read Function: ({ Value? }) -> Value,
+                read Function: ({ read Value? }) -> Value,
               }
             | {
                 read IsLuau: false,
@@ -130,7 +130,11 @@ type TokenData =
     | SymbolToken
     | EndOfFileToken
 
-export type Position = { line: number, column: number, offset: number }
+export type Position = {
+    read offset: number,
+    read line: number,
+    read lineBeginning: number,
+}
 export type Span = { read start: Position, read stop: Position }
 
 type Token = TokenData & { span: Span }
@@ -401,19 +405,25 @@ local function nextToken(state: ParseState): Token
         local next, pos = nextCharacter(state.Program, state.Position.offset)
 
         if next == "\n" then
-            state.Position.line += 1
-            state.Position.column = 1
+            state.Position = table.freeze({
+                offset = state.Position.offset,
+                line = state.Position.line + 1,
+                lineBeginning = state.Position.offset,
+            })
         end
 
         if isWhitespace(next) and not isEof(next) then
-            state.Position.offset = pos
-            state.Position.column += 1
+            state.Position = table.freeze({
+                offset = pos,
+                line = state.Position.line,
+                lineBeginning = state.Position.lineBeginning,
+            })
         end
 
         c = next
     end
 
-    local start = table.clone(state.Position)
+    local start = state.Position
     local stop = start
 
     local function tk(t: TokenData): Token
@@ -423,8 +433,13 @@ local function nextToken(state: ParseState): Token
         return tok
     end
 
-    c, state.Position.offset = nextCharacter(state.Program, state.Position.offset)
-    state.Position.column += 1
+    local pos
+    c, pos = nextCharacter(state.Program, state.Position.offset)
+    state.Position = table.freeze({
+        offset = pos,
+        line = state.Position.line,
+        lineBeginning = state.Position.lineBeginning,
+    })
 
     while not isWhitespace(c) and not isEof(c) do
         token ..= c
@@ -433,11 +448,20 @@ local function nextToken(state: ParseState): Token
 
         if token == "-" and next == "-" then
             repeat
-                c, state.Position.offset = nextCharacter(state.Program, state.Position.offset)
+                c, pos = nextCharacter(state.Program, state.Position.offset)
+
+                state.Position = table.freeze({
+                    offset = pos,
+                    line = state.Position.line + 1,
+                    lineBeginning = state.Position.lineBeginning
+                })
             until c == "\n" or isEof(c)
 
-            state.Position.column = 1
-            state.Position.line += 1
+            state.Position = table.freeze({
+                offset = pos,
+                line = state.Position.line + 1,
+                lineBeginning = pos,
+            })
             return nextToken(state)
         end
 
@@ -449,15 +473,22 @@ local function nextToken(state: ParseState): Token
             break
         end
 
-        c, state.Position.offset = next, state.Position.offset + 1
-        state.Position.column += 1
+        c, pos = next, state.Position.offset + 1
+        state.Position = table.freeze({
+            offset = pos,
+            line = state.Position.line,
+            lineBeginning = state.Position.lineBeginning,
+        })
     end
 
-    stop = table.clone(state.Position)
+    stop = state.Position
 
     if c == "\n" then
-        state.Position.column = 1
-        state.Position.line += 1
+        state.Position = table.freeze({
+            offset = pos,
+            line = state.Position.line + 1,
+            lineBeginning = pos,
+        })
     end
 
     if tonumber((nextCharacter(token, 1))) then
@@ -477,8 +508,12 @@ local function nextToken(state: ParseState): Token
     elseif token == '"' then
         local strlit = ""
         local nextC = ""
-        nextC, state.Position.offset = nextCharacter(state.Program, state.Position.offset)
-        state.Position.column += 1
+        nextC, pos = nextCharacter(state.Program, state.Position.offset)
+        state.Position = table.freeze({
+            offset = pos,
+            line = state.Position.line,
+            lineBeginning = state.Position.lineBeginning,
+        })
 
         while nextC ~= '"' do
             if isEof(nextC) then
@@ -489,8 +524,12 @@ local function nextToken(state: ParseState): Token
             end
 
             strlit ..= nextC
-            nextC, state.Position.offset = nextCharacter(state.Program, state.Position.offset)
-            state.Position.column += 1
+            nextC, pos = nextCharacter(state.Program, state.Position.offset)
+            state.Position = table.freeze({
+                offset = pos,
+                line = state.Position.line,
+                lineBeginning = state.Position.lineBeginning,
+            })
         end
 
         stop = table.clone(state.Position)
@@ -961,20 +1000,20 @@ function maybeCombineWithBinaryOperation(state: ParseState, left: Expression, pr
 end
 
 local function parseCall(state: ParseState, subject: Expression): Expression
-    local argC = nextCharacter(state.Program, state.Position.offset)
+    local maybeParens, consumeParens = peekNextToken(state)
     local args: { Expression } = {}
 
-    while argC ~= ")" do
+    while maybeParens.Type ~= ")" do
         local arg = parseExpression(state)
         if not arg then
             return invalidExpr(state, `Got end-of-file trying to parse function argument.`)
         end
 
         table.insert(args, arg)
-        argC = nextCharacter(state.Program, state.Position.offset)
+        maybeParens, consumeParens = peekNextToken(state)
     end
 
-    state.Position.offset += 1 -- skip parens
+    consumeParens()
 
     return ex({
         Type = "Call",
@@ -982,7 +1021,7 @@ local function parseCall(state: ParseState, subject: Expression): Expression
             Subject = subject,
             Arguments = args,
         },
-    }, { span = { start = subject.span.start, stop = table.clone(state.Position) } })
+    }, { span = { start = subject.span.start, stop = state.Position } })
 end
 
 local function parsePostExpression(state: ParseState, primary: Expression, precedence: number?): Expression
@@ -1256,7 +1295,11 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
 
     elseif token.Type == "," then
         -- TODO check
-        state.Position.offset += 1
+        state.Position = table.freeze({
+            offset = state.Position.offset + 1,
+            line = state.Position.line,
+            lineBeginning = state.Position.lineBeginning,
+        })
         return parseExpression(state)
 
     elseif operators[token.Type] then
@@ -1265,13 +1308,7 @@ function parseExpression(state: ParseState, precedence: number?): Expression?
 
             local nextTk, consumeNext = peekNextToken(state)
 
-            if nextTk.Type == "(" then
-                consumeNext()
-
-                inner = parseExpression(state) or invalidExpr(state, `Got end-of-file parsing '{ tokenToString(token) }' expression after parentheses.`)
-                state.Position.offset += 1 -- skip closing parens
-                state.Position.column += 1
-            elseif nextTk.Type == "..." then
+            if nextTk.Type == "..." then
                 if token.Type == "#" then
                     consumeNext()
 
@@ -1390,9 +1427,9 @@ function caw.parse(program: string): ParseResult
     local state: ParseState = {
         Program = program,
         Position = {
-            line = 1,
-            column = 1,
             offset = 1,
+            line = 1,
+            lineBeginning = 1,
         },
         FunctionDepth = 0,
         FunctionHasVariadic = false,
@@ -1419,7 +1456,7 @@ function caw.parse(program: string): ParseResult
     return { errors = errors, root = root }
 end
 
-local function makeLuauFuncValue(fn: ({ Value }) -> Value): Value
+local function makeLuauFuncValue(fn: ({ read Value? }) -> Value): Value
     return {
         Type = "function",
         Value = {
@@ -1551,7 +1588,7 @@ local function evaluate(expr: Expression): Value
     assert(expr.Type ~= "InvalidSyntax")
 
     local function fail(msg): never
-        error(`{ expr.span.start.line }:{ expr.span.start.column }: { msg }`)
+        error(`{ caw.positionToString(expr.span.start) }: { msg }`)
     end
 
     if expr.Type == "Declaration" then
@@ -1922,6 +1959,8 @@ function caw.renderCodeSnippet(program: string, err: Diagnostic, write: (string)
         write(sourceLines[err.span.start.line - 1])
     end
 
+    local startColumn = caw.columnOf(err.span.start)
+    local stopColumn = caw.columnOf(err.span.stop)
     local lines = {}
 
     for i = err.span.start.line, err.span.stop.line do
@@ -1935,10 +1974,10 @@ function caw.renderCodeSnippet(program: string, err: Diagnostic, write: (string)
         local push
 
         if i == 1 then
-            length = if #lines == 1 then err.span.stop.column - err.span.start.column else #line - err.span.start.column + 2
-            push = err.span.start.column - 1
+            length = if #lines == 1 then stopColumn - startColumn else #line - startColumn + 2
+            push = startColumn - 1
         elseif i == #lines then
-            length = #line - err.span.stop.column
+            length = stopColumn
             push = 0
         else
             local empty = string.find(line, "%S") or 1
@@ -1962,12 +2001,21 @@ function caw.logErrors(program: string, errors: { read Diagnostic? }, write: (st
     write = write or print
 
     for _, err in errors do
-        write(`{ err.span.start.line }:{ err.span.start.column }: { err.message }`)
+        write(`{ caw.positionToString(err.span.start) }: { err.message }`)
 
         if err.span.start.offset ~= 1 or err.span.stop.offset ~= 1 then
+            print("")
             caw.renderCodeSnippet(program, err, write)
         end
     end
+end
+
+function caw.columnOf(position: Position)
+    return position.offset - position.lineBeginning + 1
+end
+
+function caw.positionToString(position: Position)
+    return `{ position.line }:{ caw.columnOf(position) }`
 end
 
 return table.freeze(caw)
